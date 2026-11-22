@@ -25,6 +25,7 @@ Tidak ada password, token database, atau service key di repositori. Kunci Supaba
 | `TURSO_AUTH_TOKEN` | ya | token database Turso |
 | `ADMIN_PASSWORD` | tidak | menimpa password admin bawaan. Bila kosong, dipakai nilai `ADMIN_PASSWORD` di `api/_lib/store.js` (lihat **Password admin** di bawah). Tidak perlu diisi untuk pemakaian normal |
 | `ADMIN_PASSWORD_LOCK` | tidak | set `1` untuk mematikan penyelarasan password admin otomatis (mis. bila password hanya ingin dikelola dari UI) |
+| `PASSWORD_VAULT_KEY` | dianjurkan | kunci (≥16 karakter acak) brankas password yang dapat dilihat admin (`auth_vault`, AES-256-GCM). Bila kosong, kunci acak disimpan di tabel `meta`. Mengganti nilai ini membuat password lama di brankas tidak terbaca (atur ulang dari menu Lihat Password) |
 
 Setelah env diubah, lakukan **Redeploy** (env hanya berlaku untuk deployment baru).
 Cek status: `GET /api/rubela?action=health` → `configured`, `ready`, region database & fungsi.
@@ -98,6 +99,7 @@ akun berpassword contoh seperti `guru123` diberi password acak baru).
 | Pengumpulan tugas | semua | semua | milik sendiri (isi tugas siswa lain disamarkan) | milik anak |
 | Hasil CBT | semua | semua | milik sendiri + memperbarui skor cohort | memperbarui skor cohort |
 | Mesin Waktu (terenkripsi) | statistik & hapus | — | milik sendiri | — |
+| Streak, Arena, Game Battle (catatan belajar, riwayat soal, skor, battle) | semua + reset (`gami_reset`) | konten game | milik sendiri, hanya saat program berjalan | baca milik anak |
 
 \* Field `role`, `username`, `status`, `childIds`, `salaryRate` tidak dapat diubah selain oleh admin.
 Password yang diisi di form mana pun dikirim sekali ke server, di-hash (scrypt), lalu dihapus dari
@@ -106,6 +108,15 @@ dapat masuk dan sesinya diakhiri. Server menolak menghapus/menurunkan admin akti
 
 Pembatas percobaan: 8 kali gagal per username / 15 menit, 40 per IP / 15 menit, registrasi 10 per IP /
 jam, verifikasi password 5 kali / 10 menit. Kuis login memilih soal dan memeriksa jawaban di server.
+
+**Program gamifikasi** (`rules.gamiProblem`): pengaturan `gamiStatus` (`live`/`paused`/`scheduled` +
+`gamiLaunchAt`). Selain `live`, tulisan mentee ke catatan belajar, riwayat soal & kosakata, skor, battle, dan
+Main Bareng ditolak (kecuali membatalkan/menolak undangan battle). Jadwal yang sudah tiba langsung berlaku tanpa
+admin membuka LMS. Aksi `gami_reset` (admin, konfirmasi password, dibatasi 5 kali / 10 menit) menandai semua baris
+cakupan terpilih sebagai terhapus dalam satu transaksi dan menulis `gamiResetAt`; data baru bertanggal sebelum
+batas itu ditolak, entri riwayat soal & kartu kosakata yang lebih lama dibuang. Catatan belajar baru
+divalidasi: jenis yang dikenal, waktu ≤ 36 jam ke belakang dan ≤ 5 menit ke depan, hari cocok dengan waktunya
+(WIB–WIT), XP 0–60.
 
 ## Keterbatasan yang perlu diketahui
 
