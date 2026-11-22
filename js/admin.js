@@ -2,6 +2,8 @@
  * Manage guru, siswa, courses, view stats, reset data.
  */
 (function (global) {
+  // Isi lingkaran avatar: avatar almamater / foto / inisial (js/avatars.js).
+  const AV = (u) => (global.Avatars ? Avatars.inner(u) : UI.esc(UI.initials(u && u.name)));
   // Kelas yang sedang dibuka di tampilan detail admin (null = daftar)
   let adminCourseId = null;
 
@@ -11,6 +13,7 @@
     if (section === 'siswa') return renderUsers(container, 'siswa');
     if (section === 'orangtua') return renderParents(container);
     if (section === 'staff') return renderStaff(container, user);
+    if (section === 'data-ganda') return Duplicates.render(container, user);
     if (section === 'streak-admin') return StreakAPI.renderAdmin(container, user);
     if (section === 'arena-admin') return Arena.renderAdmin(container, user);
     if (section === 'game-admin') return GamesAdmin.render(container, user);
@@ -27,7 +30,9 @@
     // CBT & Bank Soal kini memakai workspace khusus (js/cbt.js)
     if (section === 'admin-cbt') return CbtAdmin.renderCbtHome(container, user);
     if (section === 'admin-bank-soal') return CbtAdmin.renderBankHome(container, user);
+    if (section === 'pusat-soal') return QHub.render(container, user);
     if (section === 'jadwal-kelas') return renderJadwalKelas(container, user);
+    if (section === 'rencana-materi') return Syllabus.render(container, user);
     if (section === 'batch') return renderBatch(container);
     if (section === 'pusat-konten') return ContentCenter.render(container, user);
     if (section === 'alumni') return renderAlumni(container);
@@ -72,10 +77,10 @@
         <div class="wh-inner">
           <div class="wh-eyebrow">${UI.esc(UI.greeting())} • ${UI.esc(UI.fmtFullDateTime(UI.nowInTz()))}</div>
           <h2>Selamat Datang, <span class="hl">Administrator</span></h2>
-          <p class="wh-sub">Pusat kendali LMS Rubela — kelola guru, siswa, orang tua, kelas, presensi, dan keuangan dari satu tempat.</p>
+          <p class="wh-sub">Pusat kendali LMS Rubela — kelola tutor, mentee, orang tua, kelas, presensi, dan keuangan dari satu tempat.</p>
           <div class="wh-chips">
-            <span class="wh-chip">👨‍🏫 ${gurus.length} guru</span>
-            <span class="wh-chip">👨‍🎓 ${siswas.length} siswa</span>
+            <span class="wh-chip">👨‍🏫 ${gurus.length} tutor</span>
+            <span class="wh-chip">👨‍🎓 ${siswas.length} mentee</span>
             <span class="wh-chip">👨‍👩‍👦 ${parents.length} orang tua</span>
             <span class="wh-chip">🔒 ${lockedCourses}/${courses.length} kelas terkunci</span>
             <span class="wh-chip">📋 ${todayAtt} presensi hari ini</span>
@@ -90,12 +95,12 @@
 
       <div class="stats-grid">
         <div class="stat-card accent-primary is-clickable" id="kpiGuru">
-          <div class="label">Total Guru</div>
+          <div class="label">Total Tutor</div>
           <div class="value">${gurus.length}</div>
           <div class="sub">Pengajar terdaftar</div>
         </div>
         <div class="stat-card accent-success is-clickable" id="kpiSiswa">
-          <div class="label">Total Siswa</div>
+          <div class="label">Total Mentee</div>
           <div class="value">${siswas.length}</div>
           <div class="sub">Peserta didik aktif</div>
         </div>
@@ -157,13 +162,13 @@
         ${courses.length === 0
           ? emptyState('Belum ada kelas.')
           : `<div class="table-wrap"><table class="table">
-              <thead><tr><th>Judul</th><th>Guru</th><th>Kategori</th><th>Siswa</th><th>Dibuat</th></tr></thead>
+              <thead><tr><th>Judul</th><th>Tutor</th><th>Kategori</th><th>Mentee</th><th>Dibuat</th></tr></thead>
               <tbody>${courses.slice().sort((a,b)=>b.createdAt-a.createdAt).slice(0,5).map(c => {
-                const teacher = DB.getUser(c.teacherId);
+                const tutors = DB.courseTutorNames(c);
                 const count = DB.getEnrollmentsByCourse(c.id).length;
                 return `<tr>
                   <td><strong>${UI.esc(c.title)}</strong></td>
-                  <td>${UI.esc(teacher ? teacher.name : '-')}</td>
+                  <td>${UI.esc(tutors || '-')}</td>
                   <td><span class="badge badge-info">${UI.esc(c.category || '-')}</span></td>
                   <td>${count}</td>
                   <td>${UI.fmtDate(c.createdAt)}</td>
@@ -188,16 +193,27 @@
   function renderUsers(container, role) {
     const list = DB.getUsers().filter(u => u.role === role);
     const isGuru = role === 'guru';
+    const counts = DB.classCountByUser();
+    const unplaced = list.filter(u => (u.status || 'Aktif') === 'Aktif' && !counts.get(u.id));
+    const placeOf = (u) => (counts.get(u.id) ? 'yes' : 'no');
     container.innerHTML = `
+      ${unplaced.length ? `<div class="place-banner" role="status">
+        <span class="pb-ic" aria-hidden="true">${isGuru ? '🧑‍🏫' : '🎒'}</span>
+        <div class="pb-main"><strong>${unplaced.length} ${isGuru ? 'tutor aktif belum mengajar kelas mana pun' : 'mentee aktif belum terdaftar di kelas mana pun'}</strong>
+          <span>${UI.esc(unplaced.slice(0, 4).map(u => u.name).join(', '))}${unplaced.length > 4 ? ` dan ${unplaced.length - 4} lainnya` : ''}</span></div>
+        <button type="button" class="btn btn-sm btn-secondary" id="showUnplaced">Tampilkan</button>
+      </div>` : ''}
       <div class="card">
         <div class="card-header">
-          <h3>${isGuru ? 'Daftar Guru' : 'Daftar Siswa'} (${list.length})</h3>
+          <h3>${isGuru ? 'Daftar Tutor' : 'Daftar Mentee'} (${list.length})</h3>
           <div class="flex-gap">
             <button class="btn btn-sm btn-secondary" id="exportBtn">Export Excel</button>
             <label class="btn btn-sm btn-secondary" style="cursor:pointer;">Import Excel
               <input type="file" id="importFile" accept=".xlsx,.xls,.csv" style="display:none;" />
             </label>
-            <button class="btn btn-primary btn-sm" id="addUserBtn">+ Tambah ${isGuru ? 'Guru' : 'Siswa'}</button>
+            <button class="btn btn-sm btn-secondary" id="pwViewBtn" title="Lihat password akun (perlu password admin)">🔑 Lihat Password</button>
+            <button class="btn btn-sm btn-secondary" id="bulkUserBtn" title="Buat banyak akun sekaligus dari daftar nama & nomor HP">⚡ Tambah Massal</button>
+            <button class="btn btn-primary btn-sm" id="addUserBtn">+ Tambah ${isGuru ? 'Tutor' : 'Mentee'}</button>
           </div>
         </div>
         <details class="demo-accounts" style="margin:0 0 14px;">
@@ -206,7 +222,8 @@
             Kolom yang dikenali: <strong>Nama</strong>, <strong>Username</strong>, <strong>Password</strong>, <strong>Email</strong>,
             ${isGuru
               ? '<strong>WhatsApp</strong>, <strong>Subtest</strong>, <strong>Tarif Gaji</strong>'
-              : '<strong>Telepon</strong>, <strong>Kelas</strong>, <strong>Universitas Tujuan</strong>, <strong>Jurusan Tujuan</strong>'},
+              : `<strong>Telepon</strong>, <strong>Kelas</strong>, <strong>Subtest</strong> (pisahkan koma, mis. PU, PK — kosong = semua subtest kelas utama), <strong>Universitas Tujuan</strong>, <strong>Jurusan Tujuan</strong>, <strong>Target Skor UTBK</strong> (rata-rata 200–1000),
+                 <strong>Status Pendidikan</strong> (${DB.EDU_STATUSES.map(s => UI.esc(s.label)).join(' / ')})`},
             <strong>Tanggal Lahir</strong> (format YYYY-MM-DD atau sel tanggal Excel), <strong>Agama</strong> (${DB.RELIGIONS.join(' / ')}),
             dan <strong>Status</strong>. Klik <em>Export Excel</em> untuk mendapatkan template dengan kolom lengkap.
             Bila kolom <strong>Password</strong> dikosongkan, akun dibuat dengan password <code>password123</code>.
@@ -217,6 +234,16 @@
     `;
 
     document.getElementById('addUserBtn').addEventListener('click', () => openUserForm(role));
+    document.getElementById('bulkUserBtn').addEventListener('click', () => Accounts.openBulk(role, { onDone: () => renderUsers(container, role) }));
+    document.getElementById('pwViewBtn').addEventListener('click', () => Accounts.openPasswords(role));
+    const showUn = document.getElementById('showUnplaced');
+    if (showUn) showUn.addEventListener('click', () => {
+      const sel = container.querySelector('.ds-filter[data-f="place"]');
+      if (!sel) return;
+      sel.value = 'no';
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+      sel.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    });
     // Pencarian menyeluruh: nama, username, ID, email, telepon, kelas/subtest, kampus tujuan, status.
     const statusOf = (u) => u.status || 'Aktif';
     DataSearch.mount({
@@ -224,16 +251,20 @@
       items: list,
       stateKey: 'admin-users-' + role,
       placeholder: isGuru ? 'Cari nama, username, ID, email, WhatsApp, atau subtest…' : 'Cari nama, username, ID, email, telepon, kelas, atau kampus tujuan…',
-      fields: u => [u.name, u.username, u.id, u.email, u.phone, u.whatsapp, u.subject, u.kelas, u.targetUniv, u.targetMajor, statusOf(u), u.birthDate],
+      fields: u => [u.name, u.username, u.id, u.email, u.phone, u.whatsapp, DB.userSubjects(u), DB.userSubjectsLabel(u), DB.studentSubtests(u), u.kelas, u.targetUniv, u.targetMajor, statusOf(u), u.birthDate,
+        isGuru ? '' : DB.eduStatusLabel(u.eduStatus)],
       filters: [
         { key: 'status', label: 'Semua status', get: statusOf,
           options: ['Aktif', 'Nonaktif', 'Dikeluarkan', 'Alumni'].map(v => ({ value: v, label: v })) },
         isGuru
-          ? { key: 'subject', label: 'Semua subtest', get: u => u.subject || '',
-              options: [...new Set(list.map(u => u.subject).filter(Boolean))].map(v => ({ value: v, label: v })) }
+          ? { key: 'subject', label: 'Semua subtest', get: u => DB.userSubjects(u),
+              options: [...new Set(DB.SUBTEST_NAMES.concat(...list.map(u => DB.userSubjects(u))))].map(v => ({ value: v, label: (DB.subtestByName(v) || {}).short || v })) }
           : { key: 'kelas', label: 'Semua kelas', get: u => u.kelas || '',
-              options: [...new Set(DB.getClassOptions().concat(list.map(u => u.kelas).filter(Boolean)))].map(v => ({ value: v, label: v })) }
-      ],
+              options: [...new Set(DB.getClassOptions().concat(list.map(u => u.kelas).filter(Boolean)))].map(v => ({ value: v, label: v })) },
+        { key: 'place', label: 'Semua penempatan', get: placeOf,
+          options: [{ value: 'no', label: isGuru ? 'Belum mengajar kelas' : 'Belum punya kelas' }, { value: 'yes', label: isGuru ? 'Sudah mengajar kelas' : 'Sudah punya kelas' }] }
+      ].concat(isGuru ? [] : [{ key: 'edu', label: 'Semua status pendidikan', get: u => (DB.eduStatusMeta(u.eduStatus) ? u.eduStatus : 'none'),
+        options: DB.EDU_STATUSES.map(s => ({ value: s.key, label: s.label })).concat([{ value: 'none', label: 'Belum diisi' }]) }]),
       sorts: [
         { key: 'name', label: 'Nama A–Z', cmp: (a, b) => a.name.localeCompare(b.name) },
         { key: 'name-desc', label: 'Nama Z–A', cmp: (a, b) => b.name.localeCompare(a.name) },
@@ -246,7 +277,7 @@
       empty: 'Belum ada data.',
       render: (rows, ctx) => `<div class="table-wrap"><table class="table">
           <thead><tr>
-            <th>Nama</th><th>Username</th><th>${isGuru ? 'Subtest' : 'Kelas'}</th><th>${isGuru ? 'WhatsApp' : 'Telepon'}</th><th>Tgl Lahir</th><th>Status</th><th>Aksi</th>
+            <th>Nama</th><th>Username</th><th>${isGuru ? 'Subtest' : 'Kelas Utama'}</th><th>${isGuru ? 'Kelas Diajar' : 'Kelas Subtest'}</th><th>${isGuru ? 'WhatsApp' : 'Telepon'}</th><th>Tgl Lahir</th><th>Status</th><th>Aksi</th>
           </tr></thead>
           <tbody>
             ${rows.map(u => {
@@ -256,7 +287,12 @@
               return `<tr>
               <td><div class="user-cell">${Birthday.avatarHtml(u, 34)}<div><strong>${ctx.highlight(u.name)}</strong><div class="muted small">${ctx.highlight(u.email || '-')}</div></div></div></td>
               <td>${ctx.highlight(u.username)}</td>
-              <td>${ctx.highlight(isGuru ? (u.subject || '-') : (u.kelas || '-'))}</td>
+              <td>${isGuru
+                ? (DB.userSubjects(u).length ? `<span class="chip-row">${DB.userSubjects(u).map(n => { const st = DB.subtestByName(n); return `<span class="badge badge-info" title="${UI.esc(n)}">${st ? st.icon + ' ' + UI.esc(st.short) : UI.esc(n)}</span>`; }).join('')}</span>` : '<span class="muted small">-</span>')
+                : `${ctx.highlight(u.kelas || '-')}${DB.studentSubtests(u).length ? `<div class="chip-row" title="Subtest yang diikuti">${DB.studentSubtests(u).map(n => { const st = DB.subtestByName(n); return `<span class="badge badge-info">${st ? UI.esc(st.short) : UI.esc(n)}</span>`; }).join('')}</div>` : ''}${DB.eduStatusMeta(u.eduStatus)
+                  ? `<div><span class="edu-chip edu-${u.eduStatus}" title="Status pendidikan">${UI.esc(DB.eduStatusMeta(u.eduStatus).short)}</span></div>`
+                  : '<div class="muted small">Status pendidikan belum diisi</div>'}`}</td>
+              <td class="nowrap">${counts.get(u.id) ? `<strong>${counts.get(u.id)}</strong> kelas` : `<span class="badge badge-warning">${isGuru ? 'Belum mengajar' : 'Belum ada kelas'}</span>`}</td>
               <td>${ctx.highlight(isGuru ? (u.whatsapp || '-') : (u.phone || '-'))}</td>
               <td>${u.birthDate ? `${UI.fmtYMD(u.birthDate)}${bd && bd.isToday ? ' <span class="badge badge-warning">🎂 hari ini</span>' : ''}` : '<span class="muted small">-</span>'}</td>
               <td><span class="badge ${statusBadge}">${UI.esc(statusOf(u))}</span></td>
@@ -287,30 +323,33 @@
       if (isGuru) {
         rows = users.map(u => ({
           Nama: u.name, Username: u.username, Password: u.password || '', Email: u.email || '',
-          WhatsApp: u.whatsapp || '', Subtest: u.subject || '',
+          WhatsApp: u.whatsapp || '', Subtest: DB.userSubjectsLabel(u),
           'Tarif Gaji': u.salaryRate || 0, 'Tanggal Lahir': u.birthDate || '', Status: u.status || 'Aktif'
         }));
       } else {
         rows = users.map(u => ({
           Nama: u.name, Username: u.username, Password: u.password || '', Email: u.email || '',
-          Telepon: u.phone || '', Kelas: u.kelas || '',
+          Telepon: u.phone || '', Kelas: u.kelas || '', Subtest: DB.studentSubtests(u).join(', '),
           'Universitas Tujuan': u.targetUniv || '', 'Jurusan Tujuan': u.targetMajor || '',
+          'Target Skor UTBK': (DB.utbkTarget(u) || {}).total || '',
+          'Status Pendidikan': DB.eduStatusMeta(u.eduStatus) ? DB.eduStatusLabel(u.eduStatus) : '',
           'Tanggal Lahir': u.birthDate || '', Agama: u.religion || '', Status: u.status || 'Aktif'
         }));
       }
       // Baris contoh agar kolom tetap terlihat walau data masih kosong
       if (rows.length === 0) {
         rows = [isGuru
-          ? { Nama: 'Contoh Guru', Username: 'guru_baru', Password: 'password123', Email: 'guru@rubela.edu',
+          ? { Nama: 'Contoh Tutor', Username: 'guru_baru', Password: 'password123', Email: 'guru@rubela.edu',
               WhatsApp: '08123456789', Subtest: DB.SUBTESTS[0].name, 'Tarif Gaji': 3000000, 'Tanggal Lahir': '1995-08-17', Status: 'Aktif' }
-          : { Nama: 'Contoh Siswa', Username: 'siswa_baru', Password: 'password123', Email: 'siswa@rubela.edu',
-              Telepon: '08123456789', Kelas: (DB.getClassOptions()[0] || 'X-A'),
-              'Universitas Tujuan': 'Universitas Indonesia', 'Jurusan Tujuan': 'Teknik Informatika', 'Tanggal Lahir': '2008-05-21', Agama: 'Islam', Status: 'Aktif' }];
+          : { Nama: 'Contoh Mentee', Username: 'siswa_baru', Password: 'password123', Email: 'siswa@rubela.edu',
+              Telepon: '08123456789', Kelas: (DB.getClassOptions()[0] || 'X-A'), Subtest: DB.SUBTESTS.slice(0, 2).map(x => x.short).join(', '),
+              'Universitas Tujuan': 'Universitas Indonesia', 'Jurusan Tujuan': 'Teknik Informatika', 'Target Skor UTBK': 650,
+              'Status Pendidikan': DB.EDU_STATUSES[0].label, 'Tanggal Lahir': '2008-05-21', Agama: 'Islam', Status: 'Aktif' }];
       }
       if (typeof XLSX === 'undefined') { UI.toast('Library Excel belum termuat. Coba reload halaman.', 'error'); return; }
       const ws = XLSX.utils.json_to_sheet(rows);
       const wb = XLSX.utils.book_new();
-      XLSX.utils.book_append_sheet(wb, ws, isGuru ? 'Guru' : 'Siswa');
+      XLSX.utils.book_append_sheet(wb, ws, isGuru ? 'Tutor' : 'Mentee');
       XLSX.writeFile(wb, `data_${role}_${UI.todayYMD()}.xlsx`);
       UI.toast(Auth.isServer()
         ? 'File Excel diunduh. Kolom Password sengaja kosong karena password disimpan terenkripsi di server.'
@@ -347,14 +386,18 @@
             const relMatch = DB.RELIGIONS.find(r => r.toLowerCase() === rel.toLowerCase());
             if (relMatch) record.religion = relMatch;
             if (isGuru) {
-              record.subject = row.Subtest || row.subtest || row['Mata Pelajaran'] || '';
+              record.subjects = DB.resolveSubjectNames(row.Subtest || row.subtest || row['Mata Pelajaran'] || '');
+              record.subject = record.subjects[0] || '';
               record.whatsapp = String(row.WhatsApp || row.whatsapp || row.WA || '');
               record.salaryRate = Number(row['Tarif Gaji'] || row.salaryRate || 0);
             } else {
-              record.kelas = row.Kelas || row.kelas || '';
+              record.kelas = String(row['Kelas Utama'] || row.Kelas || row.kelas || '').trim();
+              record.subtests = DB.resolveSubjectNames(row.Subtest || row.subtest || row['Subtest Diikuti'] || '');
               record.phone = String(row.Telepon || row.telepon || row.Phone || row.phone || '');
               record.targetUniv = row['Universitas Tujuan'] || row.targetUniv || '';
               record.targetMajor = row['Jurusan Tujuan'] || row.targetMajor || '';
+              try { record.utbkTarget = DB.cleanUtbkTarget({ total: row['Target Skor UTBK'] || row['Target UTBK'] || '' }, null); } catch (e2) { record.utbkTarget = null; }
+              record.eduStatus = DB.parseEduStatus(row['Status Pendidikan'] || row.eduStatus || '');
             }
             DB.addUser(record);
             added++;
@@ -369,6 +412,16 @@
       };
       reader.readAsArrayBuffer(file);
       e.target.value = ''; // reset input
+    });
+  }
+
+  /** Tombol "Lihat password saat ini" di form akun → konfirmasi password admin (js/accounts.js). */
+  function bindPwView() {
+    const b = document.querySelector('#modalBody [data-pw-view]');
+    if (!b) return;
+    b.addEventListener('click', () => {
+      const u = DB.getUser(b.dataset.pwView);
+      if (u) Accounts.openPasswords(u.role, { users: [u] });
     });
   }
 
@@ -409,48 +462,183 @@
               <div class="muted small">Opsional. Ulang tahun mentee dirayakan otomatis.</div></div>
             <div class="form-group"><label>Foto Profil</label>
               <div class="photo-field">
-                <span class="photo-prev" data-photo-prev>${editing?.photo ? `<img src="${UI.esc(editing.photo)}" alt="" />` : UI.esc(UI.initials(editing?.name || '?'))}</span>
-                <label class="btn btn-sm btn-secondary" style="cursor:pointer;">Pilih foto
+                <span class="photo-prev" data-photo-prev>${avatarInner(editing)}</span>
+                ${global.Avatars ? '<button type="button" class="btn btn-sm btn-primary" data-avatar-open aria-expanded="false">Pilih avatar</button>' : ''}
+                <label class="btn btn-sm btn-secondary" style="cursor:pointer;">Unggah foto
                   <input type="file" accept="image/png,image/jpeg,image/webp" data-photo-file style="display:none;" /></label>
                 <button type="button" class="btn btn-sm btn-ghost ${editing?.photo ? '' : 'hidden'}" data-photo-del>Hapus</button>
-              </div></div>
+                <div class="avp-host" data-avatar-panel hidden></div>
+              </div>
+              <div class="muted small">Avatar almamater lebih ringan daripada foto karena tidak menyimpan gambar.</div></div>
           </div>`;
   }
-  /** Mengikat input foto; foto dikompres lewat Editor.compressImage. */
+  const avatarInner = (u) => (global.Avatars ? Avatars.inner(u || { name: '?' }) : (u && u.photo ? `<img src="${UI.esc(u.photo)}" alt="" />` : UI.esc(UI.initials(u?.name || '?'))));
+  /**
+   * Mengikat kolom foto profil: avatar almamater (kode pendek, js/avatars.js) atau
+   * foto unggahan yang dikompres ke 320 px lewat Editor.compressImage.
+   */
   function bindPhotoField(form, editing) {
     let value = editing?.photo || '';
     const prev = form.querySelector('[data-photo-prev]');
     const file = form.querySelector('[data-photo-file]');
     const del = form.querySelector('[data-photo-del]');
+    const openBtn = form.querySelector('[data-avatar-open]');
+    const panel = form.querySelector('[data-avatar-panel]');
+    let picker = null;
     const paint = () => {
-      prev.innerHTML = value ? `<img src="${UI.esc(value)}" alt="" />` : UI.esc(UI.initials(editing?.name || '?'));
+      prev.innerHTML = avatarInner(Object.assign({}, editing || {}, { photo: value, name: editing?.name || '?' }));
       del.classList.toggle('hidden', !value);
     };
+    if (openBtn && panel) openBtn.addEventListener('click', () => {
+      const show = panel.hidden;
+      panel.hidden = !show;
+      openBtn.setAttribute('aria-expanded', String(show));
+      openBtn.textContent = show ? 'Tutup pilihan' : 'Pilih avatar';
+      if (show && !picker) picker = Avatars.mountPicker(panel, { value, user: editing, onPick: (code) => { value = code; paint(); } });
+    });
     file.addEventListener('change', async () => {
       const f = file.files[0];
       if (!f) return;
       if (!/^image\/(png|jpe?g|webp)$/i.test(f.type)) { UI.toast('Gunakan gambar PNG, JPG, atau WEBP.', 'error'); return; }
       prev.innerHTML = '<span class="spinner"></span>';
-      try { value = await Editor.compressImage(f); } catch (e) { UI.toast(e.message || 'Gagal membaca gambar.', 'error'); }
+      try { value = await Editor.compressImage(f, { maxW: 320 }); if (picker) picker.set(''); } catch (e) { UI.toast(e.message || 'Gagal membaca gambar.', 'error'); }
       paint();
       file.value = '';
     });
-    del.addEventListener('click', () => { value = ''; paint(); });
+    del.addEventListener('click', () => { value = ''; if (picker) picker.set(''); paint(); });
     return { value: () => value };
   }
-  global.ProfileFields = { profileExtraFields, bindPhotoField, validateBirthDate, religionOf };
+  /* ===== Subtest yang diampu tutor (boleh lebih dari satu) ===== */
+  function subjectPickerHtml(selected, opts) {
+    const o = opts || {};
+    const sel = new Set(selected || []);
+    const others = [...sel].filter(n => !DB.SUBTEST_NAMES.includes(n));
+    return `<fieldset class="form-group subj-pick" data-subj-pick>
+        <legend>${UI.esc(o.label || 'Subtest yang diampu')} <span class="muted small">(boleh lebih dari satu)</span></legend>
+        <div class="day-chips subj-chips">${DB.SUBTESTS.map(st => `
+          <label class="day-chip ${sel.has(st.name) ? 'is-on' : ''}" title="${UI.esc(st.name)}">
+            <input type="checkbox" name="subjects" value="${UI.esc(st.name)}" ${sel.has(st.name) ? 'checked' : ''} />
+            <span>${st.icon} ${UI.esc(st.short)}</span></label>`).join('')}</div>
+        <label class="small" for="subjOther" style="display:block;margin-top:10px;">Materi lain di luar 7 subtest UTBK <span class="muted">(opsional, pisahkan koma)</span></label>
+        <input id="subjOther" name="subjectsOther" value="${UI.esc(others.join(', '))}" placeholder="mis. Kimia Dasar, Kelas Intensif Saintek" />
+      </fieldset>`;
+  }
+  function readSubjects(form) {
+    const fd = new FormData(form);
+    return [...new Set(fd.getAll('subjects').map(String).concat(DB.resolveSubjectNames(fd.get('subjectsOther') || '')))].filter(Boolean);
+  }
+  /** Sorot chip yang dicentang (dipakai form akun tutor & profil tutor). */
+  function bindSubjectPicker(root) {
+    (root || document).querySelectorAll('[data-subj-pick] input[type="checkbox"]').forEach(cb =>
+      cb.addEventListener('change', () => cb.closest('.day-chip').classList.toggle('is-on', cb.checked)));
+  }
 
-  function openUserForm(role, editId) {
+  global.ProfileFields = { profileExtraFields, bindPhotoField, validateBirthDate, religionOf, subjectPickerHtml, readSubjects, bindSubjectPicker };
+
+  /* ===== Kelas subtest mentee: subtest pilihan (otomatis) + kelas tambahan (manual) ===== */
+  const VIA_LABEL = { main: 'otomatis', manual: 'manual', self: 'gabung sendiri' };
+  /** Subtest yang dapat dipilih: subtest LMS + subtest khusus yang dipakai kelas. */
+  function menteeSubtestChoices() {
+    const names = DB.SUBTESTS.map(st => st.name);
+    const extra = [...new Set(DB.getCourses().map(c => c.subtest).filter(n => n && !names.includes(n)))];
+    return DB.SUBTESTS.map(st => ({ name: st.name, label: `${st.icon} ${st.short}` })).concat(extra.map(n => ({ name: n, label: n })));
+  }
+  function enrollPickHtml(editing) {
+    const sel = new Set(DB.studentSubtests(editing));
+    return `<fieldset class="form-group en-pick" data-en-pick>
+        <legend>Kelas subtest</legend>
+        <div class="en-sec"><div class="en-sec-h"><strong>Subtest yang diikuti</strong><span class="muted small">Mentee otomatis masuk kelas subtest yang sudah ada. Tanpa pilihan = semua subtest kelas utama.</span></div>
+          <div class="day-chips subj-chips">${menteeSubtestChoices().map(o => `
+            <label class="day-chip ${sel.has(o.name) ? 'is-on' : ''}" title="${UI.esc(o.name)}">
+              <input type="checkbox" name="msubtests" value="${UI.esc(o.name)}" ${sel.has(o.name) ? 'checked' : ''} /><span>${UI.esc(o.label)}</span></label>`).join('')}</div></div>
+        <div class="en-plan" id="ufPlan" aria-live="polite"></div>
+        <div class="en-sec"><div class="en-sec-h"><strong>Kelas tambahan (manual)</strong><span class="muted small">Untuk kelas di luar aturan otomatis, mis. kelas kelas utama lain.</span></div>
+          <div class="en-add"><select id="ufAddCourse" aria-label="Pilih kelas tambahan"></select>
+            <button type="button" class="btn btn-sm btn-secondary" id="ufAddBtn">+ Tambah</button></div>
+          <div class="en-manual" id="ufManual"></div></div>
+      </fieldset>`;
+  }
+  /** Hubungkan pratinjau & kelas manual pada form mentee. Mengembalikan pembaca perubahan manual. */
+  function bindEnrollPick(form, editing) {
+    const kelasSel = form.querySelector('#ufKelas');
+    const statusSel = form.querySelector('[name="status"]');
+    const planBox = form.querySelector('#ufPlan');
+    const manBox = form.querySelector('#ufManual');
+    const addSel = form.querySelector('#ufAddCourse');
+    const courses = DB.getCourses();
+    const byId = new Map(courses.map(c => [c.id, c]));
+    const label = (c) => DB.courseTitle(c);
+    const cur = editing ? DB.getEnrollmentsByStudent(editing.id) : [];
+    const manual = new Map(cur.filter(e => e.via === 'manual' || e.via === 'self').map(e => [e.courseId, e.via]));
+    const removed = new Set();
+    const picked = () => [...form.querySelectorAll('[name="msubtests"]:checked')].map(c => c.value);
+    const plan = () => DB.autoEnrollPlan({ id: editing && editing.id, kelas: kelasSel ? kelasSel.value : '', subtests: picked(), status: statusSel ? statusSel.value : 'Aktif' });
+    const chip = (c, tag) => `<span class="en-chip"><span>${UI.esc(label(c))}</span>${tag ? `<em>${UI.esc(tag)}</em>` : ''}</span>`;
+    const paint = () => {
+      const pl = plan();
+      const auto = new Set(pl.courseIds);
+      if (statusSel && statusSel.value === 'Dikeluarkan') planBox.innerHTML = '<div class="en-note is-warn">Mentee yang dikeluarkan tidak terdaftar di kelas mana pun.</div>';
+      else if (pl.legacy) {
+        const list = pl.courseIds.map(id => byId.get(id)).filter(Boolean);
+        planBox.innerHTML = !(kelasSel && kelasSel.value) ? '<div class="en-note">Pilih kelas utama atau subtest agar mentee otomatis masuk kelas subtestnya.</div>'
+          : list.length ? `<div class="en-row"><span class="en-sub">Semua subtest ${UI.esc(kelasSel.value)}</span><div class="en-cs">${list.map(c => chip(c)).join('')}</div></div>`
+            : '<div class="en-note">Kelas utama ini belum dipakai kelas subtest mana pun.</div>';
+      } else {
+        planBox.innerHTML = pl.report.map(r => {
+          const st = DB.subtestByName(r.subtest);
+          const name = st ? `${st.icon} ${st.short}` : r.subtest;
+          const body = r.how === 'none'
+            ? `<div class="en-cs"><span class="en-miss">Belum ada kelas ${UI.esc(st ? st.short : r.subtest)}${kelasSel && kelasSel.value ? ` untuk ${UI.esc(kelasSel.value)}` : ''}</span>
+                ${r.others.slice(0, 3).map(c => `<button type="button" class="en-sug" data-en-add="${UI.esc(c.id)}" title="Tambahkan manual">+ ${UI.esc(label(c))}</button>`).join('')}</div>`
+            : `<div class="en-cs">${r.courses.map(c => chip(c, r.how === 'umum' ? 'kelas umum' : '')).join('')}</div>`;
+          return `<div class="en-row ${r.how === 'none' ? 'is-miss' : ''}"><span class="en-sub">${UI.esc(name)}</span>${body}</div>`;
+        }).join('');
+      }
+      const mine = [...manual.keys()].filter(id => !removed.has(id) && byId.has(id));
+      const drops = (statusSel && statusSel.value === 'Dikeluarkan') ? [] : (pl.dropIds || []).filter(id => byId.has(id) && !mine.includes(id));
+      if (drops.length) planBox.insertAdjacentHTML('beforeend', `<div class="en-row is-drop"><span class="en-sub">Keluar</span><div class="en-cs">${drops.map(id => `<span class="en-chip is-drop"><span>${UI.esc(label(byId.get(id)))}</span>
+          <button type="button" class="en-keep" data-en-add="${UI.esc(id)}" title="Tetap ikutkan sebagai kelas tambahan">Tetap ikut</button></span>`).join('')}</div>
+        <span class="muted small en-drop-note">Tidak termasuk subtest pilihan, jadi dilepas otomatis saat disimpan.</span></div>`);
+      manBox.innerHTML = mine.length ? mine.map(id => `<span class="en-chip is-man"><span>${UI.esc(label(byId.get(id)))}</span>
+          <em>${auto.has(id) ? 'juga otomatis' : UI.esc(VIA_LABEL[manual.get(id)] || 'manual')}</em>
+          <button type="button" data-en-del="${UI.esc(id)}" aria-label="Lepas ${UI.esc(label(byId.get(id)))}">×</button></span>`).join('')
+        : '<span class="muted small">Belum ada kelas tambahan.</span>';
+      const taken = new Set(mine.concat([...auto]));
+      addSel.innerHTML = '<option value="">Pilih kelas subtest…</option>' + courses.filter(c => !taken.has(c.id))
+        .sort((a, b) => label(a).localeCompare(label(b), 'id')).map(c => `<option value="${UI.esc(c.id)}">${UI.esc(label(c))}${c.active === false ? ' (nonaktif)' : ''}</option>`).join('');
+    };
+    const addCourse = (id) => { if (!byId.has(id)) return; removed.delete(id); if (!manual.has(id)) manual.set(id, 'manual'); paint(); };
+    form.querySelector('#ufAddBtn').addEventListener('click', () => addCourse(addSel.value));
+    form.querySelector('[data-en-pick]').addEventListener('click', (e) => {
+      const a = e.target.closest('[data-en-add]');
+      if (a) { addCourse(a.dataset.enAdd); return; }
+      const d = e.target.closest('[data-en-del]');
+      if (d) { removed.add(d.dataset.enDel); paint(); }
+    });
+    form.querySelectorAll('[name="msubtests"]').forEach(cb => cb.addEventListener('change', () => { cb.closest('.day-chip').classList.toggle('is-on', cb.checked); paint(); }));
+    if (kelasSel) kelasSel.addEventListener('change', paint);
+    if (statusSel) statusSel.addEventListener('change', paint);
+    paint();
+    return {
+      subtests: picked,
+      /** Terapkan kelas manual setelah akun disimpan. @returns {{added:number, removed:number}} */
+      apply(studentId) {
+        const now = new Map(DB.getEnrollmentsByStudent(studentId).map(e => [e.courseId, e.via]));
+        let added = 0, dropped = 0;
+        manual.forEach((via, id) => {
+          if (removed.has(id)) { if (now.has(id) && now.get(id) !== 'main') { DB.unenroll(id, studentId); dropped++; } return; }
+          if (!now.has(id) && DB.enroll(id, studentId, 'manual')) added++;
+        });
+        return { added, removed: dropped };
+      }
+    };
+  }
+
+  /** opts.onSaved: dipanggil setelah simpan (bawaan: gambar ulang daftar pengguna). */
+  function openUserForm(role, editId, opts) {
     const isGuru = role === 'guru';
     const editing = editId ? DB.getUser(editId) : null;
-    const title = editing ? `Edit ${isGuru ? 'Guru' : 'Siswa'}` : `Tambah ${isGuru ? 'Guru' : 'Siswa'}`;
-
-    /* Daftar subtest diambil dari konstanta bersama DB.SUBTESTS supaya tidak
-     * ada dua sumber kebenaran, dan selalu tersedia opsi "Lainnya" agar
-     * bimbel bisa menambah materi di luar tujuh subtest UTBK. */
-    const SUBTESTS = DB.SUBTEST_NAMES;
-    const curSubject = editing ? (editing.subject || '') : '';
-    const isOtherSubject = !!curSubject && !SUBTESTS.includes(curSubject);
+    const title = editing ? `Edit ${isGuru ? 'Tutor' : 'Mentee'}` : `Tambah ${isGuru ? 'Tutor' : 'Mentee'}`;
 
     // Status options
     const STATUSES = ['Aktif', 'Nonaktif', 'Dikeluarkan'];
@@ -479,24 +667,14 @@
               </select>
             </div>
           </div>
-          <div class="form-group"><label for="guSubject">Guru Subtest</label>
-            <select name="subject" id="guSubject" required>
-              <option value="">-- Pilih Subtest --</option>
-              ${SUBTESTS.map(s => `<option value="${UI.esc(s)}" ${curSubject === s ? 'selected' : ''}>${UI.esc(s)}</option>`).join('')}
-              <option value="__OTHER__" ${isOtherSubject ? 'selected' : ''}>✏️ Lainnya (tulis manual)</option>
-            </select>
-          </div>
-          <div class="form-group ${isOtherSubject ? '' : 'hidden'}" id="guSubjectOtherBox">
-            <label for="guSubjectOther">Nama Subtest / Materi (manual)</label>
-            <input name="subjectOther" id="guSubjectOther" value="${UI.esc(isOtherSubject ? curSubject : '')}"
-                   placeholder="mis. Kimia Dasar, Kelas Intensif Saintek" />
-            <div class="muted small">Dipakai bila materi yang diampu di luar tujuh subtest UTBK.</div>
-          </div>
+          ${subjectPickerHtml(DB.userSubjects(editing))}
           <div class="form-group"><label>Tarif Gaji per Bulan (Rp)</label>
             <input name="salaryRate" type="number" min="0" value="${editing?.salaryRate || 0}" /></div>
           ${profileExtraFields(editing)}
           <div class="form-group"><label>Password ${editing ? '(kosongkan jika tidak diubah)' : ''}</label>
-            <input type="password" name="password" ${editing ? '' : 'required minlength="6"'} /></div>
+            <input type="password" name="password" ${editing ? '' : 'required minlength="6"'} />
+            ${editing ? `<button type="button" class="btn btn-sm btn-secondary mt-1" data-pw-view="${UI.esc(editing.id)}">🔑 Lihat password saat ini</button>` : ''}</div>
+          <div id="userDupWarn" class="alert alert-warning small dup-warn" hidden></div>
           <div id="userFormError" class="alert alert-error hidden"></div>
           <div class="flex-gap" style="justify-content:flex-end;">
             <button type="button" class="btn btn-secondary" id="cancelBtn">Batal</button>
@@ -524,20 +702,33 @@
             </div>
           </div>
           <div class="form-row">
-            <div class="form-group"><label>Kelas</label>
-              <select name="kelas">
-                <option value="">-- Pilih Kelas --</option>
-                ${CLASS_OPTIONS.map(c => `<option value="${c}" ${editing?.kelas === c ? 'selected' : ''}>${c}</option>`).join('')}
+            <div class="form-group"><label for="ufKelas">Kelas Utama</label>
+              <select name="kelas" id="ufKelas">
+                <option value="">— Belum ditempatkan —</option>
+                ${CLASS_OPTIONS.map(c => `<option value="${UI.esc(c)}" ${editing?.kelas === c ? 'selected' : ''}>${UI.esc(c)}</option>`).join('')}
               </select>
             </div>
             <div class="form-group"><label>Tujuan Universitas</label>
               <input name="targetUniv" value="${UI.esc(editing?.targetUniv || '')}" placeholder="Nama universitas tujuan" /></div>
           </div>
-          <div class="form-group"><label>Jurusan Tujuan</label>
-            <input name="targetMajor" value="${UI.esc(editing?.targetMajor || '')}" placeholder="Jurusan yang dituju" /></div>
+          <div class="form-row">
+            <div class="form-group"><label>Jurusan Tujuan</label>
+              <input name="targetMajor" value="${UI.esc(editing?.targetMajor || '')}" placeholder="Jurusan yang dituju" /></div>
+            <div class="form-group"><label for="ufEdu">Status Pendidikan</label>
+              <select name="eduStatus" id="ufEdu" aria-describedby="ufEduHint">
+                <option value="">— Belum diisi —</option>
+                ${DB.EDU_STATUSES.map(s => `<option value="${s.key}" ${editing?.eduStatus === s.key ? 'selected' : ''}>${UI.esc(s.label)}</option>`).join('')}
+              </select>
+              <div class="muted small" id="ufEduHint" aria-live="polite"></div>
+            </div>
+          </div>
+          ${enrollPickHtml(editing)}
+          <fieldset class="form-group ut-pick"><legend>Target skor UTBK</legend>${UtbkTarget.fieldsHtml(DB.utbkTarget(editing))}</fieldset>
           ${profileExtraFields(editing)}
           <div class="form-group"><label>Password ${editing ? '(kosongkan jika tidak diubah)' : ''}</label>
-            <input type="password" name="password" ${editing ? '' : 'required minlength="6"'} /></div>
+            <input type="password" name="password" ${editing ? '' : 'required minlength="6"'} />
+            ${editing ? `<button type="button" class="btn btn-sm btn-secondary mt-1" data-pw-view="${UI.esc(editing.id)}">🔑 Lihat password saat ini</button>` : ''}</div>
+          <div id="userDupWarn" class="alert alert-warning small dup-warn" hidden></div>
           <div id="userFormError" class="alert alert-error hidden"></div>
           <div class="flex-gap" style="justify-content:flex-end;">
             <button type="button" class="btn btn-secondary" id="cancelBtn">Batal</button>
@@ -550,22 +741,37 @@
     document.getElementById('cancelBtn').addEventListener('click', () => UI.modal.close());
     const photo = bindPhotoField(document.getElementById('userForm'), editing);
 
-    /* Opsi "Lainnya" pada subtest tutor: tampilkan kolom manual bila dipilih.
-     * Pola yang sama dipakai pada form kelas agar konsisten. */
-    const subjSel = document.getElementById('guSubject');
-    const subjBox = document.getElementById('guSubjectOtherBox');
-    const subjInp = document.getElementById('guSubjectOther');
-    const syncSubject = () => {
-      if (!subjSel) return;
-      const other = subjSel.value === '__OTHER__';
-      subjBox.classList.toggle('hidden', !other);
-      subjInp.required = other;
+    bindSubjectPicker(document.getElementById('userForm'));
+    // Mentee: pratinjau kelas subtest otomatis (kelas utama + subtest pilihan) dan kelas tambahan manual.
+    const enrollPick = isGuru ? null : bindEnrollPick(document.getElementById('userForm'), editing);
+    const eduSel = document.getElementById('ufEdu');
+    if (eduSel) {
+      const paintEdu = () => { document.getElementById('ufEduHint').textContent = DB.absenceRuleText(eduSel.value); };
+      eduSel.addEventListener('change', paintEdu);
+      paintEdu();
+    }
+    // Peringatan langsung bila nama/email/nomor sudah dipakai akun lain (data ganda).
+    const dupBox = document.getElementById('userDupWarn');
+    const dupDraft = () => {
+      const f = document.getElementById('userForm');
+      const v = (n) => { const el = f.querySelector(`[name="${n}"]`); return el ? el.value : ''; };
+      return { role, name: v('name'), email: v('email'), phone: v('phone'), whatsapp: v('whatsapp') };
     };
-    if (subjSel) { subjSel.addEventListener('change', syncSubject); syncSubject(); }
-    const currentSubject = () => {
-      if (!subjSel) return '';
-      return subjSel.value === '__OTHER__' ? (subjInp.value || '').trim() : subjSel.value;
+    const dupList = () => (global.Duplicates ? Duplicates.similarUsers(dupDraft(), editing && editing.id) : []);
+    let dupT = null;
+    const paintDup = () => {
+      const list = dupList();
+      dupBox.hidden = !list.length;
+      dupBox.innerHTML = list.length ? `<strong>Kemungkinan data ganda:</strong><ul>${list.slice(0, 4).map(x =>
+        `<li>${UI.esc(x.u.name)} (@${UI.esc(x.u.username)}, ${UI.esc({ siswa: 'mentee', guru: 'tutor', orangtua: 'orang tua', admin: 'admin' }[x.u.role] || x.u.role)}) — ${UI.esc(x.why)}</li>`).join('')}</ul>` : '';
     };
+    ['name', 'email', 'phone', 'whatsapp'].forEach(n => {
+      const el = document.querySelector(`#userForm [name="${n}"]`);
+      if (el) el.addEventListener('input', () => { clearTimeout(dupT); dupT = setTimeout(paintDup, 250); });
+    });
+    if (editing) paintDup();
+    bindPwView();
+    const currentSubjects = () => readSubjects(document.getElementById('userForm'));
 
     document.getElementById('userForm').addEventListener('submit', (e) => {
       e.preventDefault();
@@ -580,6 +786,13 @@
       const birthDate = String(fd.get('birthDate') || '');
       const bdErr = validateBirthDate(birthDate);
       if (bdErr) { err.textContent = bdErr; err.classList.remove('hidden'); return; }
+      let utbkTarget = null;
+      if (!isGuru) {
+        try { utbkTarget = UtbkTarget.readFields(e.target, Auth.getSession() && Auth.getSession().id); } catch (e2) { err.textContent = e2.message; err.classList.remove('hidden'); return; }
+        const old = DB.utbkTarget(editing);
+        // Tanpa perubahan angka: pertahankan cap waktu & pengisi lama.
+        if (old && utbkTarget && old.total === utbkTarget.total && JSON.stringify(old.subtests || {}) === JSON.stringify(utbkTarget.subtests)) utbkTarget = old;
+      }
 
       if (!editing) {
         if (DB.findUserByUsername(username)) {
@@ -587,46 +800,73 @@
           err.classList.remove('hidden');
           return;
         }
-        if (isGuru && !currentSubject()) {
-          err.textContent = 'Pilih subtest atau tulis nama materinya secara manual.';
+        const dups = dupList();
+        if (dups.length && !UI.confirmDialog(`${dups[0].u.name} (@${dups[0].u.username}) sudah terdaftar dengan ${dups[0].why}. Tetap buat akun baru?`)) return;
+        if (isGuru && !currentSubjects().length) {
+          err.textContent = 'Pilih minimal satu subtest, atau tulis nama materinya secara manual.';
           err.classList.remove('hidden');
           return;
         }
         const record = { id: DB.uid('u'), role, name, username, email, password, status, birthDate, photo: photo.value(), religion: religionOf(fd) };
         if (isGuru) {
-          record.subject = currentSubject();
+          record.subjects = currentSubjects();
+          record.subject = record.subjects[0];
           record.whatsapp = fd.get('whatsapp').trim();
           record.salaryRate = Number(fd.get('salaryRate') || 0);
         } else {
           record.kelas = fd.get('kelas');
+          record.subtests = enrollPick.subtests();
+          record.utbkTarget = utbkTarget;
           record.phone = fd.get('phone').trim();
           record.targetUniv = fd.get('targetUniv').trim();
           record.targetMajor = fd.get('targetMajor').trim();
+          record.eduStatus = DB.eduStatusMeta(fd.get('eduStatus')) ? fd.get('eduStatus') : '';
         }
         DB.addUser(record);
-        UI.toast('Berhasil menambahkan.');
+        if (enrollPick) enrollPick.apply(record.id);
+        const joined = isGuru ? 0 : DB.getEnrollmentsByStudent(record.id).length;
+        UI.toast(joined ? `Mentee ditambahkan dan terdaftar di ${joined} kelas subtest.` : 'Berhasil menambahkan.', 'success');
       } else {
-        if (isGuru && !currentSubject()) {
-          err.textContent = 'Pilih subtest atau tulis nama materinya secara manual.';
+        if (isGuru && !currentSubjects().length) {
+          err.textContent = 'Pilih minimal satu subtest, atau tulis nama materinya secara manual.';
           err.classList.remove('hidden');
           return;
         }
         const patch = { name, email, status, birthDate, photo: photo.value(), religion: religionOf(fd) };
         if (isGuru) {
-          patch.subject = currentSubject();
+          patch.subjects = currentSubjects();
+          patch.subject = patch.subjects[0];
           patch.whatsapp = fd.get('whatsapp').trim();
           patch.salaryRate = Number(fd.get('salaryRate') || 0);
         } else {
           patch.kelas = fd.get('kelas');
+          patch.subtests = enrollPick.subtests();
+          patch.utbkTarget = utbkTarget;
           patch.phone = fd.get('phone').trim();
           patch.targetUniv = fd.get('targetUniv').trim();
           patch.targetMajor = fd.get('targetMajor').trim();
+          patch.eduStatus = DB.eduStatusMeta(fd.get('eduStatus')) ? fd.get('eduStatus') : '';
         }
         if (password) patch.password = password;
+        const beforeIds = isGuru ? null : new Set(DB.getEnrollmentsByStudent(editing.id).map(e => e.courseId));
+        const expelling = !isGuru && status === 'Dikeluarkan' && (editing.status || 'Aktif') !== 'Dikeluarkan';
+        const returning = !isGuru && status !== 'Dikeluarkan' && (editing.status || 'Aktif') === 'Dikeluarkan';
+        if (expelling) {
+          const nGroups = (global.Groups ? Groups._data.all() : []).filter(g => (g.memberIds || []).includes(editing.id)).length;
+          const nParents = DB.getParentsOfStudent(editing.id).length;
+          if (!UI.confirmDialog(`Keluarkan ${editing.name}?\n\n• Dilepas dari kelas utama ${editing.kelas || '-'} dan ${beforeIds.size} kelas subtest\n• Dikeluarkan dari ${nGroups} grup belajar\n• Tautan ke ${nParents} orang tua diputus\n• Tidak dapat login lagi\n\nNilai, presensi, dan pembayaran lama tetap tersimpan untuk laporan. Status bisa diaktifkan lagi untuk memulihkan kelasnya.`)) return;
+        }
         DB.updateUser(editing.id, patch);
-        UI.toast('Perubahan disimpan.');
+        if (enrollPick && !expelling) enrollPick.apply(editing.id);
+        const nowIds = isGuru ? null : DB.getEnrollmentsByStudent(editing.id).map(e => e.courseId);
+        const plus = nowIds ? nowIds.filter(id => !beforeIds.has(id)).length : 0;
+        const minus = nowIds ? [...beforeIds].filter(id => !nowIds.includes(id)).length : 0;
+        if (expelling) UI.toast(`${editing.name} dikeluarkan dari ${minus} kelas subtest beserta grup dan tautan orang tuanya.`, 'success');
+        else if (returning) UI.toast(`${editing.name} aktif kembali${plus ? ` dan dipulihkan ke ${plus} kelas subtest` : ''}.`, 'success');
+        else UI.toast(`Perubahan disimpan.${plus ? ` Masuk ${plus} kelas subtest.` : ''}${minus ? ` Keluar dari ${minus} kelas subtest.` : ''}`, 'success');
       }
       UI.modal.close();
+      if (opts && typeof opts.onSaved === 'function') { opts.onSaved(); return; }
       const container = document.getElementById('content');
       renderUsers(container, role);
     });
@@ -652,11 +892,11 @@
           <p class="muted small" style="margin:8px 0 0;">
             Kolom yang dikenali: <strong>Judul Kelas</strong>, <strong>Subtest</strong>,
             <strong>Kelas Utama</strong> (pisahkan koma, mis. "Kelas 11-A, Kelas 11-B"),
-            <strong>Username Guru</strong> (boleh beberapa, pisahkan koma untuk kelas dengan lebih dari satu tutor),
+            <strong>Username Tutor</strong> (boleh beberapa, pisahkan koma untuk kelas dengan lebih dari satu tutor),
             <strong>Hari</strong>, <strong>Jam Mulai</strong>, <strong>Jam Selesai</strong>,
             <strong>Tanggal Mulai</strong>, <strong>Jumlah Pertemuan</strong>, <strong>Tautan Kelas</strong>,
             <strong>Kategori</strong>, <strong>Deskripsi</strong>, <strong>Biaya</strong>, dan <strong>Password</strong>.
-            Siswa pada kelas utama yang dicantumkan otomatis terdaftar. Kelas dengan judul yang sama akan dilewati.
+            Mentee pada kelas utama yang dicantumkan otomatis terdaftar. Kelas dengan judul yang sama akan dilewati.
           </p>
         </details>
         <div id="courseSearch"></div>
@@ -702,46 +942,46 @@
       ],
       sorts: [
         { key: 'title', label: 'Judul A–Z', cmp: (a, b) => DB.courseTitle(a).localeCompare(DB.courseTitle(b)) },
-        { key: 'students', label: 'Siswa terbanyak', cmp: (a, b) => DB.getEnrollmentsByCourse(b.id).length - DB.getEnrollmentsByCourse(a.id).length },
+        { key: 'students', label: 'Mentee terbanyak', cmp: (a, b) => DB.getEnrollmentsByCourse(b.id).length - DB.getEnrollmentsByCourse(a.id).length },
         { key: 'new', label: 'Terbaru', cmp: (a, b) => (b.createdAt || 0) - (a.createdAt || 0) }
       ],
       pageSize: 15,
       empty: 'Belum ada kelas.',
-      render: (rows, ctx) => `<div class="table-wrap"><table class="table">
-          <thead><tr><th>Kelas</th><th>Subtest</th><th>Kelas Utama</th><th>Tutor</th><th>Jadwal</th><th>Password</th><th>Siswa</th><th>Status</th><th>Aksi</th></tr></thead>
+      render: (rows, ctx) => `<div class="table-wrap"><table class="table table-courses">
+          <thead><tr><th>Kelas</th><th>Tutor</th><th>Jadwal</th><th>Mentee</th><th>Akses</th><th>Status</th><th class="nowrap" style="text-align:right;">Aksi</th></tr></thead>
           <tbody>
             ${rows.map(c => {
               const tutors = DB.courseTeachers(c);
               const enrollCount = DB.getEnrollmentsByCourse(c.id).length;
               const locked = DB.hasCoursePassword(c.id);
               const st = DB.subtestByName(c.subtest);
+              const sc = c.schedule || {};
+              const days = (sc.days || []).map(d => d.slice(0, 3)).join(', ');
+              const time = sc.time ? `${sc.time}–${DB.planEndFor(sc.time)}` : '';
+              const desc = RichText ? RichText.plain(c.description, 90) : (c.description || '');
+              const off = c.active === false;
               return `<tr>
-                <td><strong>${ctx.highlight(DB.courseTitle(c))}</strong>
-                  <div class="small muted">${UI.esc(RichText ? RichText.plain(c.description, 70) : (c.description || ''))}</div></td>
-                <td>${st ? `<span class="badge badge-info">${st.icon} ${UI.esc(st.short)}</span>`
-                          : `<span class="badge badge-gray">${UI.esc(c.subtest || c.category || '-')}</span>`}</td>
-                <td>${(c.mainClasses || []).length
-                  ? (c.mainClasses).map(k => `<span class="badge badge-gray" style="margin:1px;">${UI.esc(k)}</span>`).join('')
-                  : '<span class="muted small">-</span>'}</td>
-                <td>${tutors.length
-                  ? tutors.map(t => `<div class="small">${ctx.highlight(t.name)}</div>`).join('')
-                  : '<span class="muted small">-</span>'}</td>
-                <td class="small">${UI.esc(DB.courseScheduleLabel(c))}</td>
-                <td>${locked
-                  ? `<span class="badge badge-warning" title="Password kelas">🔒 ${UI.esc(c.password)}</span>`
+                <td><div class="cls-cell"><span class="cls-ic" aria-hidden="true">${st ? st.icon : '📘'}</span>
+                  <div class="cls-main"><strong>${ctx.highlight(DB.courseTitle(c))}</strong>
+                    ${desc ? `<span class="cls-desc" title="${UI.esc(desc)}">${UI.esc(desc)}</span>` : ''}</div></div></td>
+                <td>${UI.peopleStack(tutors, 3)}</td>
+                <td>${days || time ? `<span class="sched-cell"><b>${UI.esc(time || '—')}</b><span class="muted">${UI.esc(days || 'hari belum diatur')}</span></span>` : '<span class="muted small">Belum diatur</span>'}</td>
+                <td class="nowrap"><strong>${enrollCount}</strong></td>
+                <td><span class="pw-cell">${locked
+                  ? `<span class="badge badge-warning" title="Password kelas: ${UI.esc(c.password)}">🔒 Berpassword</span>`
                   : '<span class="badge badge-gray">Terbuka</span>'}
-                  <button class="btn btn-sm btn-secondary" data-set-pw="${c.id}" style="margin-left:6px;">Atur</button>
-                </td>
-                <td>${enrollCount}</td>
-                <td>${c.active === false ? '<span class="badge badge-gray">Nonaktif</span>' : '<span class="badge badge-success">Aktif</span>'}
-                  ${c.newStudentPolicy === 'fromJoin' ? '<div class="muted small">siswa baru: konten baru</div>' : ''}</td>
-                <td class="actions">
-                  <button class="btn btn-sm btn-primary" data-open-course="${c.id}">📂 Lihat Kelas</button>
-                  <button class="btn btn-sm btn-secondary" data-manage-students="${c.id}">Kelola Siswa</button>
-                  <button class="btn btn-sm btn-secondary" data-edit-course="${c.id}">Edit</button>
-                  <button class="btn btn-sm btn-secondary" data-vis-toggle="course:${c.id}" data-on="${c.active === false ? 0 : 1}">${c.active === false ? '▶ Aktifkan' : '⏸ Matikan'}</button>
-                  <button class="btn btn-sm btn-danger" data-del="${c.id}">Hapus</button>
-                </td>
+                  <button type="button" class="icon-xs" data-set-pw="${c.id}" aria-label="Atur password kelas" title="Atur password kelas"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg></button></span></td>
+                <td>${off ? '<span class="badge badge-gray">Nonaktif</span>' : '<span class="badge badge-success">Aktif</span>'}
+                  ${c.newStudentPolicy === 'fromJoin' ? '<div class="muted small">mentee baru: konten baru</div>' : ''}</td>
+                <td class="actions"><div class="row-acts">
+                  <button class="btn btn-sm btn-primary" data-open-course="${c.id}">Buka</button>
+                  ${UI.actionMenu([
+                    { label: 'Kelola mentee', icon: '👥', attrs: `data-manage-students="${c.id}"` },
+                    { label: 'Edit kelas', icon: '✏️', attrs: `data-edit-course="${c.id}"` },
+                    { label: off ? 'Aktifkan kelas' : 'Matikan kelas', icon: off ? '▶' : '⏸', attrs: `data-vis-toggle="course:${c.id}" data-on="${off ? 0 : 1}"` },
+                    { label: 'Hapus kelas', icon: '🗑', danger: true, attrs: `data-del="${c.id}"` }
+                  ], 'Aksi kelas ' + DB.courseTitle(c))}
+                </div></td>
               </tr>`;
             }).join('')}
           </tbody>
@@ -763,23 +1003,23 @@
           Deskripsi: c.description || '',
           Biaya: c.price || 0,
           Password: c.password || '',
-          'Username Guru': tutors.map(t => t.username).join(', '),
-          'Nama Guru': tutors.map(t => t.name).join(', '),
+          'Username Tutor': tutors.map(t => t.username).join(', '),
+          'Nama Tutor': tutors.map(t => t.name).join(', '),
           Hari: (sc.days || []).join(', '),
           'Jam Mulai': sc.time || '',
-          'Jam Selesai': sc.endTime || '',
+          'Jam Selesai': sc.time ? DB.planEndFor(sc.time) : '',
           'Tanggal Mulai': sc.startDate || '',
           'Jumlah Pertemuan': sc.sessions || '',
           'Tautan Kelas': c.meetingLink || '',
-          'Jumlah Siswa': DB.getEnrollmentsByCourse(c.id).length
+          'Jumlah Mentee': DB.getEnrollmentsByCourse(c.id).length
         };
       });
       if (rows.length === 0) {
         const g = DB.getUsers().find(u => u.role === 'guru');
         rows = [{
           'Judul Kelas': DB.SUBTESTS[0].name, Kategori: 'TPS', Deskripsi: 'Kelas persiapan Penalaran Umum.',
-          Biaya: 500000, Password: 'pu2026', 'Username Guru': g ? g.username : 'guru1',
-          'Nama Guru': g ? g.name : '', 'Jumlah Siswa': 0
+          Biaya: 500000, Password: 'pu2026', 'Username Tutor': g ? g.username : 'guru1',
+          'Nama Tutor': g ? g.name : '', 'Jumlah Mentee': 0
         }];
       }
       const ws = XLSX.utils.json_to_sheet(rows);
@@ -810,7 +1050,7 @@
             if (!title) { skipped++; return; }
             if (existingTitles.has(title.toLowerCase())) { skipped++; return; }
 
-            const uname = String(row['Username Guru'] || row['username guru'] || row.Guru || row.guru || '').trim();
+            const uname = String(row['Username Tutor'] || row['username tutor'] || row['Username Guru'] || row['username guru'] || row.Tutor || row.Guru || row.guru || '').trim();
             let teacher = uname ? DB.findUserByUsername(uname) : null;
             if (!teacher || teacher.role !== 'guru') {
               teacher = gurus[0] || null;
@@ -819,7 +1059,7 @@
             if (!teacher) { skipped++; return; }
 
             // Kolom opsional: beberapa username tutor & beberapa kelas utama
-            const extraTutors = String(row['Username Guru'] || '').split(/[,;]/).map(x => x.trim()).filter(Boolean)
+            const extraTutors = String(row['Username Tutor'] || row['Username Guru'] || '').split(/[,;]/).map(x => x.trim()).filter(Boolean)
               .map(u => DB.findUserByUsername(u)).filter(t => t && t.role === 'guru').map(t => t.id);
             const teacherIds = extraTutors.length ? [...new Set(extraTutors)] : [teacher.id];
             const mains = String(row['Kelas Utama'] || row['kelas utama'] || '').split(/[,;]/)
@@ -840,7 +1080,8 @@
               schedule: {
                 days,
                 time: String(row['Jam Mulai'] || row.Jam || '').trim(),
-                endTime: String(row['Jam Selesai'] || '').trim(),
+                // Setiap pertemuan 90 menit: kolom "Jam Selesai" di berkas diabaikan.
+                endTime: DB.planEndFor(String(row['Jam Mulai'] || row.Jam || '').trim()),
                 startDate: String(row['Tanggal Mulai'] || '').trim() || UI.todayYMD(),
                 sessions: Number(row['Jumlah Pertemuan'] || 16) || 16
               }
@@ -850,7 +1091,7 @@
           });
 
           let msg = `Import selesai: ${added} kelas ditambahkan, ${skipped} dilewati (duplikat/kosong).`;
-          if (noTeacher) msg += ` ${noTeacher} baris memakai guru default karena username guru tidak ditemukan.`;
+          if (noTeacher) msg += ` ${noTeacher} baris memakai tutor default karena username tutor tidak ditemukan.`;
           UI.toast(msg, added > 0 ? 'success' : 'info');
           renderCourses(container);
         } catch (err) {
@@ -904,24 +1145,24 @@
                   <input type="checkbox" name="mainClass" value="${UI.esc(mc.name)}" ${selMains.has(mc.name) ? 'checked' : ''} />
                   <div>
                     <div class="tgt-name">${UI.esc(mc.name)}</div>
-                    <div class="tgt-meta">${mc.active} siswa aktif</div>
+                    <div class="tgt-meta">${mc.active} mentee aktif</div>
                   </div>
                 </label>`).join('')}
           </div>
-          <p class="muted small" style="margin:8px 0 0;">Seluruh siswa pada kelas utama yang dicentang otomatis terdaftar di kelas ini.</p>
+          <p class="muted small" style="margin:8px 0 0;">Seluruh mentee pada kelas utama yang dicentang otomatis terdaftar di kelas ini.</p>
         </div>
 
         <div class="form-group">
           <label>Tutor Pengajar <span class="muted small">(boleh lebih dari satu)</span></label>
           <div class="tgt-grid">
             ${gurus.length === 0
-              ? '<div class="muted small">Belum ada guru aktif.</div>'
+              ? '<div class="muted small">Belum ada tutor aktif.</div>'
               : gurus.map(g => `
                 <label class="tgt-box ${selTeachers.has(g.id) ? 'is-on' : ''}">
                   <input type="checkbox" name="teacherIds" value="${g.id}" ${selTeachers.has(g.id) ? 'checked' : ''} />
                   <div>
                     <div class="tgt-name">${UI.esc(g.name)}</div>
-                    <div class="tgt-meta">${UI.esc(g.subject ? (DB.subtestByName(g.subject)?.short || g.subject) : 'Tanpa subtest')}</div>
+                    <div class="tgt-meta">${UI.esc(DB.userSubjectsLabel(g) || 'Tanpa subtest')}</div>
                   </div>
                 </label>`).join('')}
           </div>
@@ -939,10 +1180,10 @@
         </div>
 
         <div class="form-row">
-          <div class="form-group"><label>Jam Mulai</label>
-            <input name="time" type="time" value="${UI.esc(sched.time || '16:00')}" /></div>
-          <div class="form-group"><label>Jam Selesai</label>
-            <input name="endTime" type="time" value="${UI.esc(sched.endTime || '17:30')}" /></div>
+          <div class="form-group"><label for="acTime">Jam Mulai</label>
+            <input id="acTime" name="time" type="time" step="300" max="22:29" value="${UI.esc(sched.time || '16:00')}" /></div>
+          <div class="form-group"><label for="acEnd">Jam Selesai <span class="muted small">(otomatis 90 menit)</span></label>
+            <input id="acEnd" type="time" readonly tabindex="-1" value="${UI.esc(DB.planEndFor(sched.time || '16:00'))}" /></div>
         </div>
         <div class="form-row">
           <div class="form-group"><label>Tanggal Mulai Kelas</label>
@@ -969,15 +1210,15 @@
         <div class="form-group">
           <label>🔒 Password Kelas (untuk "Jelajah Kelas")</label>
           <input name="password" value="${UI.esc(editing?.password || '')}" placeholder="Kosongkan bila kelas terbuka tanpa password" />
-          <p class="muted small" style="margin:6px 0 0;">Hanya diminta saat siswa bergabung sendiri lewat halaman
+          <p class="muted small" style="margin:6px 0 0;">Hanya diminta saat mentee bergabung sendiri lewat halaman
           <strong>Jelajah Kelas</strong>. Pendaftaran lewat kelas utama tidak memerlukan password.</p>
         </div>
 
         <div class="form-row">
           <div class="form-group"><label>Status kelas</label>
-            <select name="active"><option value="1" ${editing?.active !== false ? 'selected' : ''}>Aktif — terlihat siswa</option>
-              <option value="0" ${editing?.active === false ? 'selected' : ''}>Nonaktif — disembunyikan dari siswa & orang tua</option></select></div>
-          <div class="form-group"><label>Siswa yang bergabung belakangan</label>
+            <select name="active"><option value="1" ${editing?.active !== false ? 'selected' : ''}>Aktif — terlihat mentee</option>
+              <option value="0" ${editing?.active === false ? 'selected' : ''}>Nonaktif — disembunyikan dari mentee & orang tua</option></select></div>
+          <div class="form-group"><label>Mentee yang bergabung belakangan</label>
             <select name="newStudentPolicy"><option value="all" ${editing?.newStudentPolicy !== 'fromJoin' ? 'selected' : ''}>Langsung melihat semua materi, tugas & ujian</option>
               <option value="fromJoin" ${editing?.newStudentPolicy === 'fromJoin' ? 'selected' : ''}>Hanya konten baru; konten lama dibuka lewat "Aktifkan ulang"</option></select></div>
         </div>
@@ -1013,8 +1254,12 @@
         updatePreview();
       });
     });
-    form.querySelectorAll('[name="time"], [name="endTime"], [name="subtestOther"]')
-      .forEach(el => el.addEventListener('input', updatePreview));
+    form.querySelectorAll('[name="time"], [name="subtestOther"]')
+      .forEach(el => el.addEventListener('input', () => {
+        const end = form.querySelector('#acEnd');
+        if (end) end.value = DB.planEndFor(form.querySelector('[name="time"]').value);
+        updatePreview();
+      }));
 
     function currentSubtest() {
       return subSel.value === '__OTHER__' ? (otherInp.value || '').trim() : subSel.value;
@@ -1028,12 +1273,13 @@
       const tutorNames = tIds.map(id => (DB.getUser(id) || {}).name).filter(Boolean);
       const studentCount = mains.reduce((n, k) =>
         n + DB.getStudentsByMainClass(k).filter(x => (x.status || 'Aktif') === 'Aktif').length, 0);
-      const title = [mains.join(', '), st ? st.short : currentSubtest(), tutorNames.join(' & ')]
+      const title = [mains.join(', '), st ? st.short : currentSubtest()]
         .filter(Boolean).join(' • ') || '(lengkapi data di atas)';
       document.getElementById('acPreview').innerHTML =
         `<strong>Nama kelas:</strong> ${UI.esc(title)}<br>
-         <strong>Jadwal:</strong> ${days.length ? UI.esc(days.join(', ')) : '(belum dipilih)'} ${UI.esc(fd.get('time') || '')}${fd.get('endTime') ? '–' + UI.esc(fd.get('endTime')) : ''}<br>
-         <strong>Perkiraan siswa:</strong> ${studentCount} siswa dari ${mains.length} kelas utama`;
+         <strong>Tutor:</strong> ${tutorNames.length ? UI.esc(tutorNames.join(', ')) : '(belum dipilih)'}<br>
+         <strong>Jadwal:</strong> ${days.length ? UI.esc(days.join(', ')) : '(belum dipilih)'} ${UI.esc(fd.get('time') || '')}${fd.get('time') ? '–' + UI.esc(DB.planEndFor(fd.get('time'))) : ''}<br>
+         <strong>Perkiraan mentee:</strong> ${studentCount} mentee dari ${mains.length} kelas utama`;
     }
     updatePreview();
 
@@ -1049,9 +1295,7 @@
       const days = fd.getAll('days');
 
       const st = DB.subtestByName(subtest);
-      const tutorNames = teacherIds.map(id => (DB.getUser(id) || {}).name).filter(Boolean);
-      const title = [mains.join(', '), st ? st.short : subtest, tutorNames.join(' & ')]
-        .filter(Boolean).join(' • ');
+      const title = [mains.join(', '), st ? st.short : subtest].filter(Boolean).join(' • ');
 
       const payload = {
         subtest,
@@ -1068,14 +1312,14 @@
         schedule: {
           days,
           time: fd.get('time') || '',
-          endTime: fd.get('endTime') || '',
+          endTime: DB.planEndFor(fd.get('time') || ''),
           startDate: fd.get('startDate') || UI.todayYMD(),
           sessions: Number(fd.get('sessions') || 16)
         }
       };
       const sc = payload.schedule;
-      if (sc.time && sc.endTime && DB.timeToMinutes(sc.endTime) <= DB.timeToMinutes(sc.time)) {
-        UI.toast('Jam selesai jadwal rutin harus setelah jam mulai.', 'error'); return;
+      if (sc.time && DB.timeToMinutes(sc.time) + DB.PLAN_MINUTES > 24 * 60 - 1) {
+        UI.toast('Jam mulai terlalu malam: pertemuan 90 menit harus selesai sebelum 23.59.', 'error'); return;
       }
       // Peringatan dini: jadwal rutin bertabrakan dengan kelas lain di kelas utama / tutor yang sama.
       const routineClash = payload.active ? DB.courseScheduleConflicts(payload, editing ? editing.id : null) : [];
@@ -1084,15 +1328,21 @@
         (x.mainClasses.length ? ` — kelas utama ${x.mainClasses.join(', ')}` : '') +
         (x.tutors.length ? ` — tutor ${x.tutors.map(id => (DB.getUser(id) || {}).name).filter(Boolean).join(', ')}` : '')).join('\n') +
         '\n\nIsi otomatis War Jadwal akan melewati tanggal yang bentrok. Tetap simpan jadwal rutin ini?')) return;
+      // Data ganda: kelas lain dengan judul sama atau subtest + kelas utama yang sama.
+      const twins = global.Duplicates ? Duplicates.similarCourses(payload, editing ? editing.id : null) : [];
+      if (twins.length && !UI.confirmDialog(`Kelas serupa sudah ada:\n${twins.slice(0, 5).map(c => '• ' + DB.courseTitle(c) + (DB.courseTutorsShort(c) ? ' — ' + DB.courseTutorsShort(c, 3) : '')).join('\n')}\n\nTetap simpan kelas ini?`)) return;
 
       if (editing) {
-        DB.updateCourse(editing.id, payload);
-        const r = DB.syncCourseMainClasses(editing.id, mains);
-        UI.toast(`Kelas diperbarui.${r && r.added ? ' ' + r.added + ' siswa baru terdaftar.' : ''}`);
+        const before = new Set(DB.getEnrollmentsByCourse(editing.id).map(e => e.studentId));
+        DB.updateCourse(editing.id, payload);           // kelas utama baru didaftarkan, yang dihapus dilepas
+        const after = new Set(DB.getEnrollmentsByCourse(editing.id).map(e => e.studentId));
+        const joined = [...after].filter(x => !before.has(x)).length;
+        const left = [...before].filter(x => !after.has(x)).length;
+        UI.toast(`Kelas diperbarui.${joined ? ` ${joined} mentee baru terdaftar.` : ''}${left ? ` ${left} mentee dilepas.` : ''}`);
       } else {
         const created = DB.addCourse(payload);
         const n = DB.getEnrollmentsByCourse(created.id).length;
-        UI.toast(`Kelas dibuat dengan ${n} siswa dari ${mains.length} kelas utama.`);
+        UI.toast(`Kelas dibuat dengan ${n} mentee dari ${mains.length} kelas utama.`);
       }
       UI.modal.close();
       renderCourses(container);
@@ -1131,26 +1381,29 @@
     });
   }
 
-  /* ========== KELOLA SISWA DI KELAS (berbasis kelas utama) ==========
-   * Tidak perlu mencentang siswa satu per satu: cukup pilih kelas utama,
-   * lengkap dengan keterangan jumlah siswa di dalamnya.
+  /* ========== KELOLA MENTEE DI KELAS ==========
+   * Otomatis: pilih kelas utama (semua mentee di dalamnya terdaftar) — mentee yang memilih
+   * subtest kelas ini juga masuk otomatis. Manual: tambah mentee perorangan.
    */
   function openBulkEnrollModal(courseId, container) {
     const course = DB.getCourse(courseId);
     const mainClasses = DB.getMainClassesWithCounts();
-    const enrolledIds = new Set(DB.getEnrollmentsByCourse(courseId).map(e => e.studentId));
+    const enr = DB.getEnrollmentsByCourse(courseId);
+    const enrolledIds = new Set(enr.map(e => e.studentId));
     const selMains = new Set(course.mainClasses || []);
-
-    // Siswa yang terdaftar namun kelas utamanya tidak dicentang (perorangan)
-    const extraStudents = [...enrolledIds]
-      .map(id => DB.getUser(id))
-      .filter(u => u && !selMains.has(u.kelas));
+    const people = (list) => list.map(e => DB.getUser(e.studentId)).filter(Boolean);
+    // Perorangan = didaftarkan admin/tutor atau bergabung sendiri; otomatis lewat subtest pilihan (bukan kelas utama).
+    const extraStudents = people(enr.filter(e => e.via === 'manual' || e.via === 'self' || (!e.via && !selMains.has((DB.getUser(e.studentId) || {}).kelas))));
+    const bySubtest = people(enr.filter(e => e.via === 'main')).filter(u => !selMains.has(u.kelas));
+    const addable = DB.getUsers().filter(u => u.role === 'siswa' && (u.status || 'Aktif') !== 'Dikeluarkan' && !enrolledIds.has(u.id))
+      .sort((a, b) => a.name.localeCompare(b.name, 'id'));
+    const staged = new Set();
 
     const body = `
       <div class="muted small mb-2">
-        Pilih <strong>kelas utama</strong> yang mengisi kelas
-        <strong>${UI.esc(DB.courseTitle(course))}</strong>. Semua siswa di dalam kelas utama
-        tersebut akan terdaftar otomatis — tidak perlu mencentang satu per satu.
+        Pilih <strong>kelas utama</strong> yang mengisi kelas <strong>${UI.esc(DB.courseTitle(course))}</strong>.
+        Semua mentee di kelas utama itu terdaftar otomatis. Mentee yang memilih subtest ${UI.esc((DB.subtestByName(course.subtest) || {}).short || course.subtest || '')}
+        di data mentee juga masuk otomatis bila kelas utamanya belum punya kelas subtest ini.
       </div>
       <div class="tgt-grid">
         ${mainClasses.length === 0
@@ -1161,16 +1414,20 @@
               <input type="checkbox" name="mc" value="${UI.esc(mc.name)}" ${selMains.has(mc.name) ? 'checked' : ''} />
               <div>
                 <div class="tgt-name">${UI.esc(mc.name)}</div>
-                <div class="tgt-meta">${mc.active} siswa aktif${already ? ` • ${already} sudah terdaftar` : ''}</div>
+                <div class="tgt-meta">${mc.active} mentee aktif${already ? ` • ${already} sudah terdaftar` : ''}</div>
               </div>
             </label>`;
           }).join('')}
       </div>
+      ${bySubtest.length ? `<p class="muted small mt-2">Otomatis dari subtest pilihan: ${bySubtest.map(s => UI.esc(s.name)).join(', ')}.</p>` : ''}
+
+      <div class="en-sec mt-2"><div class="en-sec-h"><strong>Tambah mentee perorangan</strong><span class="muted small">tetap terdaftar walau kelas utamanya tidak dicentang</span></div>
+        <div class="en-add"><select id="beAddSel" aria-label="Pilih mentee"></select><button type="button" class="btn btn-sm btn-secondary" id="beAddBtn">+ Tambah</button></div>
+        <div class="en-manual" id="beStaged"></div></div>
 
       ${extraStudents.length ? `
       <div class="alert alert-warning mt-2">
-        <strong>${extraStudents.length} siswa terdaftar perorangan</strong>
-        (kelas utamanya tidak dicentang): ${extraStudents.map(s => UI.esc(s.name)).join(', ')}.
+        <strong>${extraStudents.length} mentee terdaftar perorangan</strong>: ${extraStudents.map(s => UI.esc(s.name)).join(', ')}.
         Mereka tetap terdaftar kecuali Anda menghapusnya di bawah.
       </div>
       <label class="qe-check"><input type="checkbox" id="dropExtra" /> Hapus juga pendaftaran perorangan tersebut</label>` : ''}
@@ -1181,35 +1438,49 @@
         <button type="button" class="btn btn-primary" id="saveEnrollBtn">Simpan Perubahan</button>
       </div>`;
 
-    UI.modal.open('Kelola Siswa di Kelas', body);
+    UI.modal.open('Kelola Mentee di Kelas', body);
     document.getElementById('cancelBtn').addEventListener('click', () => UI.modal.close());
 
     const boxes = [...document.querySelectorAll('[name="mc"]')];
     const preview = document.getElementById('enrollPreview');
+    const addSel = document.getElementById('beAddSel');
+    const stagedBox = document.getElementById('beStaged');
     const updatePreview = () => {
       const picked = boxes.filter(b => b.checked).map(b => b.value);
       const total = picked.reduce((n, k) =>
         n + DB.getStudentsByMainClass(k).filter(x => (x.status || 'Aktif') === 'Aktif').length, 0);
-      preview.innerHTML = picked.length
-        ? `Akan terdaftar: <strong>${total} siswa</strong> dari ${picked.length} kelas utama (${UI.esc(picked.join(', '))}).`
-        : 'Belum ada kelas utama dipilih — seluruh pendaftaran berbasis kelas utama akan dilepas.';
+      preview.innerHTML = (picked.length
+        ? `Kelas utama: <strong>${total} mentee</strong> dari ${picked.length} kelas utama (${UI.esc(picked.join(', '))}).`
+        : 'Belum ada kelas utama dipilih — pendaftaran dari kelas utama akan dilepas.')
+        + (staged.size ? ` Ditambah perorangan: <strong>${staged.size}</strong>.` : '');
     };
+    const paintStaged = () => {
+      addSel.innerHTML = '<option value="">Pilih mentee…</option>' + addable.filter(u => !staged.has(u.id))
+        .map(u => `<option value="${UI.esc(u.id)}">${UI.esc(u.name)}${u.kelas ? ' • ' + UI.esc(u.kelas) : ''}</option>`).join('');
+      stagedBox.innerHTML = staged.size ? [...staged].map(id => { const u = DB.getUser(id); return `<span class="en-chip is-man"><span>${UI.esc(u ? u.name : id)}</span>
+          <button type="button" data-be-del="${UI.esc(id)}" aria-label="Batal tambah ${UI.esc(u ? u.name : id)}">×</button></span>`; }).join('')
+        : '<span class="muted small">Belum ada.</span>';
+      updatePreview();
+    };
+    document.getElementById('beAddBtn').addEventListener('click', () => { if (addSel.value) { staged.add(addSel.value); paintStaged(); } });
+    stagedBox.addEventListener('click', (e) => { const b = e.target.closest('[data-be-del]'); if (b) { staged.delete(b.dataset.beDel); paintStaged(); } });
     boxes.forEach(b => b.addEventListener('change', () => {
       b.closest('.tgt-box').classList.toggle('is-on', b.checked);
       updatePreview();
     }));
-    updatePreview();
+    paintStaged();
 
     document.getElementById('saveEnrollBtn').addEventListener('click', () => {
       const picked = boxes.filter(b => b.checked).map(b => b.value);
       const res = DB.syncCourseMainClasses(courseId, picked);
-      let dropped = 0;
+      let dropped = 0, manual = 0;
       const dropExtra = document.getElementById('dropExtra');
       if (dropExtra && dropExtra.checked) {
         extraStudents.forEach(s => { DB.unenroll(courseId, s.id); dropped++; });
       }
+      staged.forEach(id => { if (DB.enroll(courseId, id, 'manual')) manual++; });
       const total = DB.getEnrollmentsByCourse(courseId).length;
-      UI.toast(`Tersimpan: ${total} siswa terdaftar${res && res.added ? ` (+${res.added} baru)` : ''}${dropped ? `, ${dropped} perorangan dilepas` : ''}.`);
+      UI.toast(`Tersimpan: ${total} mentee terdaftar${res && res.added ? ` (+${res.added} otomatis)` : ''}${manual ? `, +${manual} perorangan` : ''}${dropped ? `, ${dropped} perorangan dilepas` : ''}.`);
       UI.modal.close();
       renderCourses(container);
     });
@@ -1232,7 +1503,7 @@
         <button class="btn btn-secondary btn-sm" id="acBack">← Kembali ke Semua Kelas</button>
         <div class="flex-gap">
           <button class="btn btn-secondary btn-sm" id="acPw">🔒 Password Kelas</button>
-          <button class="btn btn-secondary btn-sm" id="acStudents">👥 Kelola Siswa</button>
+          <button class="btn btn-secondary btn-sm" id="acStudents">👥 Kelola Mentee</button>
           <button class="btn btn-primary btn-sm" id="acEdit">Edit Kelas</button>
         </div>
       </div>
@@ -1243,7 +1514,7 @@
             <h3 class="mt-0">${st ? st.icon + ' ' : ''}${UI.esc(DB.courseTitle(course))}</h3>
             <div class="muted small">
               ${UI.esc(course.subtest || course.category || 'Umum')} •
-              ${enrollments.length} siswa • ${tutors.length} tutor
+              ${enrollments.length} mentee • ${tutors.length} tutor
             </div>
           </div>
           <span class="badge ${DB.hasCoursePassword(course.id) ? 'badge-warning' : 'badge-gray'}">
@@ -1254,7 +1525,7 @@
         <div class="table-wrap"><table class="table">
           <tbody>
             <tr><th style="width:170px;">Kelas Utama</th><td>${(course.mainClasses || []).length
-              ? (course.mainClasses).map(k => `<span class="badge badge-info" style="margin:2px;">${UI.esc(k)} (${DB.getStudentsByMainClass(k).length} siswa)</span>`).join('')
+              ? (course.mainClasses).map(k => `<span class="badge badge-info" style="margin:2px;">${UI.esc(k)} (${DB.getStudentsByMainClass(k).length} mentee)</span>`).join('')
               : '<span class="muted">Belum diisi</span>'}</td></tr>
             <tr><th>Tutor</th><td>${tutors.length
               ? tutors.map(t => `<span class="badge badge-success" style="margin:2px;">${UI.esc(t.name)}</span>`).join('')
@@ -1277,9 +1548,10 @@
         <button class="tab-btn" data-atab="recordings">Rekaman (${DB.getRecordingsByCourse(course.id).length})</button>
         <button class="tab-btn" data-atab="assignments">Tugas (${DB.getAssignmentsByCourse(course.id).length})</button>
         <button class="tab-btn" data-atab="cbts">CBT (${DB.getCbtsByCourse(course.id).length})</button>
+        <button class="tab-btn" data-atab="syllabus">Rencana Materi (${DB.materialPlansForCourse(course.id).length})</button>
         <button class="tab-btn" data-atab="whiteboard">Whiteboard</button>
         <button class="tab-btn" data-atab="attendance">Presensi</button>
-        <button class="tab-btn" data-atab="students">Siswa (${enrollments.length})</button>
+        <button class="tab-btn" data-atab="students">Mentee (${enrollments.length})</button>
       </div>
       <div id="tabContent"></div>
     `;
@@ -1328,7 +1600,7 @@
         </div>
         ${batches.length === 0 ? emptyState('Belum ada tahun akademik. Buat yang pertama!') : `
         <div class="table-wrap"><table class="table">
-          <thead><tr><th>Nama Batch</th><th>Mulai</th><th>Berakhir</th><th>Siswa</th><th>Konten angkatan lama</th><th>Status</th><th>Aksi</th></tr></thead>
+          <thead><tr><th>Nama Batch</th><th>Mulai</th><th>Berakhir</th><th>Mentee</th><th>Konten angkatan lama</th><th>Status</th><th>Aksi</th></tr></thead>
           <tbody>
             ${batches.map(b => {
               const isExpired = b.endDate && b.endDate < today;
@@ -1358,8 +1630,8 @@
       </div>
 
       <div class="card">
-        <div class="card-header"><h3>Assign Siswa ke Batch</h3></div>
-        <p class="muted small">Pilih batch lalu assign siswa yang belum memiliki batch.</p>
+        <div class="card-header"><h3>Assign Mentee ke Batch</h3></div>
+        <p class="muted small">Pilih batch lalu assign mentee yang belum memiliki batch.</p>
         <div class="form-row" style="max-width:500px;">
           <div class="form-group"><label>Batch</label>
             <select id="assignBatch">
@@ -1377,7 +1649,7 @@
     document.getElementById('addBatchBtn').addEventListener('click', () => openBatchForm(container));
     container.querySelectorAll('[data-edit-batch]').forEach(b => b.addEventListener('click', () => openBatchForm(container, b.dataset.editBatch)));
     container.querySelectorAll('[data-del-batch]').forEach(b => b.addEventListener('click', () => {
-      if (!UI.confirmDialog('Hapus batch ini? Siswa di batch ini akan kehilangan assignment batch.')) return;
+      if (!UI.confirmDialog('Hapus batch ini? Mentee di batch ini akan kehilangan assignment batch.')) return;
       // Remove batchId from students
       DB.getUsers().filter(u => u.batchId === b.dataset.delBatch).forEach(u => DB.updateUser(u.id, { batchId: null }));
       DB.deleteBatch(b.dataset.delBatch);
@@ -1391,10 +1663,10 @@
     container.querySelectorAll('[data-graduate]').forEach(b => b.addEventListener('click', () => {
       const batchId = b.dataset.graduate;
       const batch = DB.getBatch(batchId);
-      if (!UI.confirmDialog(`Luluskan semua siswa di batch "${batch.name}" ke Alumni?`)) return;
+      if (!UI.confirmDialog(`Luluskan semua mentee di batch "${batch.name}" ke Alumni?`)) return;
       const students = DB.getUsers().filter(u => u.role === 'siswa' && u.batchId === batchId);
       students.forEach(u => DB.updateUser(u.id, { status: 'Alumni', batchId: batchId }));
-      UI.toast(`${students.length} siswa dipindahkan ke Alumni.`);
+      UI.toast(`${students.length} mentee dipindahkan ke Alumni.`);
       renderBatch(container);
     }));
 
@@ -1469,7 +1741,7 @@
     const inBatch = new Set(allStudents.filter(u => u.batchId === batchId).map(u => u.id));
 
     const body = `
-      <div class="muted small mb-1">Centang siswa untuk batch <strong>${UI.esc(batch.name)}</strong></div>
+      <div class="muted small mb-1">Centang mentee untuk batch <strong>${UI.esc(batch.name)}</strong></div>
       <div style="max-height:350px;overflow-y:auto;border:1px solid var(--gray-200);border-radius:6px;">
         ${allStudents.map(s => `
           <label style="display:flex;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid var(--gray-100);cursor:pointer;">
@@ -1484,7 +1756,7 @@
         <button type="button" class="btn btn-secondary" id="cancelBtn">Batal</button>
         <button type="button" class="btn btn-primary" id="saveBatchAssign">Simpan</button>
       </div>`;
-    UI.modal.open('Assign Siswa ke Batch', body);
+    UI.modal.open('Assign Mentee ke Batch', body);
     document.getElementById('cancelBtn').addEventListener('click', () => UI.modal.close());
     document.getElementById('saveBatchAssign').addEventListener('click', () => {
       const checks = document.querySelectorAll('#modalBody input[name="sid"]');
@@ -1510,7 +1782,7 @@
     container.innerHTML = `
       <div class="card">
         <div class="card-header"><h3>Daftar Alumni (${alumni.length})</h3></div>
-        ${alumni.length === 0 ? emptyState('Belum ada alumni. Siswa otomatis masuk alumni saat batch-nya selesai dan diluluskan.') : `
+        ${alumni.length === 0 ? emptyState('Belum ada alumni. Mentee otomatis masuk alumni saat batch-nya selesai dan diluluskan.') : `
         <div class="table-wrap"><table class="table">
           <thead><tr><th>Nama</th><th>Email</th><th>Batch</th><th>Universitas Tujuan</th><th>Jurusan</th><th>Aksi</th></tr></thead>
           <tbody>
@@ -1530,9 +1802,9 @@
       </div>
     `;
     container.querySelectorAll('[data-reactivate]').forEach(b => b.addEventListener('click', () => {
-      if (!UI.confirmDialog('Aktifkan kembali siswa ini? Status akan berubah ke Aktif.')) return;
+      if (!UI.confirmDialog('Aktifkan kembali mentee ini? Status akan berubah ke Aktif.')) return;
       DB.updateUser(b.dataset.reactivate, { status: 'Aktif' });
-      UI.toast('Siswa diaktifkan kembali.');
+      UI.toast('Mentee diaktifkan kembali.');
       renderAlumni(container);
     }));
   }
@@ -1542,7 +1814,7 @@
    * Kalimatnya berbeda per peran dan sepenuhnya dikelola dari sini.
    */
   const MOTIV_ROLES = [
-    { key: 'siswa', label: '👨‍🎓 Siswa', hint: 'Tampil di Overview siswa' },
+    { key: 'siswa', label: '👨‍🎓 Mentee', hint: 'Tampil di Overview mentee' },
     { key: 'guru', label: '👨‍🏫 Tutor', hint: 'Tampil di Overview tutor' },
     { key: 'orangtua', label: '👨‍👩‍👦 Orang Tua', hint: 'Tampil di Overview orang tua' }
   ];
@@ -1562,8 +1834,8 @@
           </label>
         </div>
         <p class="muted small">
-          Setiap peran memiliki daftar kalimat sendiri. Sistem memilih satu kalimat aktif
-          secara bergilir tiap hari, dan pengguna dapat menekan “Kutipan Lain” untuk melihat kalimat lainnya.
+          Setiap peran memiliki daftar kalimat sendiri (${DB.getMotivations().filter(m => m.builtin).length} kalimat bawaan + tambahan admin).
+          Satu kalimat tampil per hari secara berurutan; setelah semua kalimat aktif tampil, putaran dimulai lagi dari awal.
           Menonaktifkan sakelar di atas menyembunyikan kotak ini dari semua dashboard.
         </p>
         ${!enabled ? '<div class="alert alert-info" style="margin-bottom:0;">Kotak motivasi sedang dimatikan — tidak tampil di dashboard mana pun.</div>' : ''}
@@ -1584,7 +1856,6 @@
     const prev = document.getElementById('mvPreview');
     prev.innerHTML = MOTIV_ROLES.map(r => Shared.motivationHtml(r.key) ||
       `<div class="empty"><div class="empty-icon">💤</div>Belum ada kutipan aktif untuk ${UI.esc(r.label.replace(/^\S+\s/, ''))}.</div>`).join('');
-    Shared.bindMotivation(prev);
 
     document.getElementById('mvEnabled').addEventListener('change', (e) => {
       DB.setSetting('motivationEnabled', e.target.checked);
@@ -1604,55 +1875,57 @@
     const box = document.getElementById('mvBox');
     const role = motivRole;
     const meta = MOTIV_ROLES.find(r => r.key === role);
-    const list = DB.getMotivations(role);
+    const list = DB.getMotivations(role).sort((a, b) => a._order - b._order);
     const activeCount = list.filter(m => m.active !== false).length;
-
+    const cyc = DB.motivationCycle(role);
     box.innerHTML = `
       <div class="card">
         <div class="card-header">
-          ${UI.secHead('📝', `Kutipan untuk ${meta.label.replace(/^\S+\s/, '')}`, `${list.length} kalimat • ${activeCount} aktif • ${meta.hint}`)}
+          ${UI.secHead('📝', `Kutipan untuk ${meta.label.replace(/^\S+\s/, '')}`, `${list.length} kalimat • ${activeCount} aktif • ${meta.hint}${cyc ? ` • hari ini ke-${cyc.pos + 1} dari ${cyc.total}, putaran ke-${cyc.round}` : ''}`)}
           <div class="flex-gap">
-            <button class="btn btn-sm btn-secondary" id="mvBulk">⚡ Tambah Banyak</button>
+            <button class="btn btn-sm btn-secondary" id="mvBulk">⬆ Impor massal</button>
             <button class="btn btn-sm btn-primary" id="mvAdd">+ Tambah Kutipan</button>
           </div>
         </div>
-        ${list.length === 0 ? emptyState('Belum ada kutipan untuk peran ini.') : `
-        <div class="table-wrap"><table class="table">
-          <thead><tr><th>Kalimat</th><th>Penulis</th><th>Status</th><th>Dibuat</th><th>Aksi</th></tr></thead>
-          <tbody>${list.map(m => `<tr>
-            <td><strong>${UI.esc(m.text)}</strong></td>
-            <td class="muted small">${UI.esc(m.author || '-')}</td>
-            <td>${m.active === false ? '<span class="badge badge-gray">Nonaktif</span>' : '<span class="badge badge-success">Aktif</span>'}</td>
-            <td class="muted small">${m.createdAt ? UI.fmtDate(m.createdAt) : '-'}</td>
-            <td class="actions">
-              <button class="btn btn-sm btn-secondary" data-mv-toggle="${m.id}">${m.active === false ? 'Aktifkan' : 'Matikan'}</button>
-              <button class="btn btn-sm btn-secondary" data-mv-edit="${m.id}">Edit</button>
-              <button class="btn btn-sm btn-danger" data-mv-del="${m.id}">Hapus</button>
-            </td>
-          </tr>`).join('')}</tbody>
-        </table></div>`}
-      </div>
-    `;
-
+        <div id="mvList"></div>
+      </div>`;
     document.getElementById('mvAdd').addEventListener('click', () => openMotivForm(container, role, null));
     document.getElementById('mvBulk').addEventListener('click', () => openMotivBulk(container, role));
-    box.querySelectorAll('[data-mv-edit]').forEach(b => b.addEventListener('click', () =>
-      openMotivForm(container, role, b.dataset.mvEdit)));
-    box.querySelectorAll('[data-mv-toggle]').forEach(b => b.addEventListener('click', () => {
-      const m = DB.getMotivations().find(x => x.id === b.dataset.mvToggle);
-      if (!m) return;
-      DB.updateMotivation(m.id, { active: m.active === false });
-      UI.toast(m.active === false ? 'Kutipan diaktifkan.' : 'Kutipan dimatikan.');
-      renderMotivasi(container);
-    }));
-    box.querySelectorAll('[data-mv-del]').forEach(b => b.addEventListener('click', () => {
-      if (!UI.confirmDialog('Hapus kutipan ini?')) return;
-      DB.deleteMotivation(b.dataset.mvDel);
-      UI.toast('Kutipan dihapus.');
-      renderMotivasi(container);
-    }));
-
-    if (global.Responsive) Responsive.apply(box);
+    DataSearch.mount({
+      container: box.querySelector('#mvList'), items: list, stateKey: 'motiv-admin-' + role,
+      placeholder: 'Cari kalimat atau penulis…', fields: m => [m.text, m.author],
+      filters: [{ key: 'st', label: 'Semua status', get: m => (m.active === false ? 'off' : 'on'), options: [{ value: 'on', label: 'Aktif' }, { value: 'off', label: 'Nonaktif' }] },
+        { key: 'src', label: 'Semua asal', get: m => (m.builtin ? 'b' : 'a'), options: [{ value: 'b', label: 'Bawaan' }, { value: 'a', label: 'Tambahan admin' }] }],
+      pageSize: 20, empty: 'Belum ada kutipan untuk peran ini.',
+      render: (rows, ctx) => `<div class="table-wrap"><table class="table">
+          <thead><tr><th>Kalimat</th><th>Penulis</th><th>Status</th><th>Aksi</th></tr></thead>
+          <tbody>${rows.map(m => `<tr>
+            <td><strong>${ctx.highlight(m.text)}</strong></td>
+            <td class="muted small">${ctx.highlight(m.author || '-')}</td>
+            <td>${m.active === false ? '<span class="badge badge-gray">Nonaktif</span>' : '<span class="badge badge-success">Aktif</span>'}${m.builtin ? ' <span class="badge badge-gray">Bawaan</span>' : ''}${cyc && cyc.motivation.id === m.id ? ' <span class="badge badge-info">Hari ini</span>' : ''}</td>
+            <td class="actions">
+              <button class="btn btn-sm btn-secondary" data-mv-toggle="${UI.esc(m.id)}">${m.active === false ? 'Aktifkan' : 'Matikan'}</button>
+              <button class="btn btn-sm btn-secondary" data-mv-edit="${UI.esc(m.id)}">Edit</button>
+              ${m.builtin ? '' : `<button class="btn btn-sm btn-danger" data-mv-del="${UI.esc(m.id)}">Hapus</button>`}
+            </td></tr>`).join('')}</tbody></table></div>`,
+      onPaint: (res) => {
+        res.querySelectorAll('[data-mv-edit]').forEach(b => b.addEventListener('click', () => openMotivForm(container, role, b.dataset.mvEdit)));
+        res.querySelectorAll('[data-mv-toggle]').forEach(b => b.addEventListener('click', () => {
+          const m = DB.getMotivations().find(x => x.id === b.dataset.mvToggle);
+          if (!m) return;
+          DB.updateMotivation(m.id, { active: m.active === false });
+          UI.toast(m.active === false ? 'Kutipan diaktifkan.' : 'Kutipan dimatikan.');
+          renderMotivasi(container);
+        }));
+        res.querySelectorAll('[data-mv-del]').forEach(b => b.addEventListener('click', () => {
+          if (!UI.confirmDialog('Hapus kutipan ini?')) return;
+          DB.deleteMotivation(b.dataset.mvDel);
+          UI.toast('Kutipan dihapus.');
+          renderMotivasi(container);
+        }));
+        if (global.Responsive) Responsive.apply(res);
+      }
+    });
   }
 
   function openMotivForm(container, role, editId) {
@@ -1705,49 +1978,27 @@
     });
   }
 
+  /** Impor massal kata motivasi: Excel/CSV/Word/PDF/teks, dapat dirapikan dengan AI. */
   function openMotivBulk(container, role) {
-    const body = `
-      <form id="mvBulkForm" class="form">
-        <div class="form-group"><label>Untuk Peran</label>
-          <select name="role">
-            ${MOTIV_ROLES.map(r => `<option value="${r.key}" ${role === r.key ? 'selected' : ''}>${UI.esc(r.label.replace(/^\S+\s/, ''))}</option>`).join('')}
-          </select>
-        </div>
-        <div class="form-group"><label>Daftar Kalimat — satu kalimat per baris</label>
-          <textarea name="lines" rows="9" required placeholder="Kalimat pertama&#10;Kalimat kedua&#10;Kalimat ketiga"></textarea>
-          <div class="muted small">Baris kosong diabaikan. Kalimat yang sudah ada tidak akan diduplikasi.</div>
-        </div>
-        <div class="form-group"><label>Penulis / Sumber</label>
-          <input name="author" value="Tim Rubela" />
-        </div>
-        <div class="flex-gap" style="justify-content:flex-end;">
-          <button type="button" class="btn btn-secondary" id="mvBulkCancel">Batal</button>
-          <button type="submit" class="btn btn-primary">Tambahkan Semua</button>
-        </div>
-      </form>
-    `;
-    UI.modal.open('Tambah Banyak Kutipan', body);
-    document.getElementById('mvBulkCancel').addEventListener('click', () => UI.modal.close());
-    document.getElementById('mvBulkForm').addEventListener('submit', (e) => {
-      e.preventDefault();
-      const f = new FormData(e.target);
-      const targetRole = f.get('role');
-      const author = String(f.get('author') || '').trim() || 'Tim Rubela';
-      const existing = new Set(DB.getMotivations(targetRole).map(m => m.text.trim().toLowerCase()));
-      let added = 0, skipped = 0;
-      String(f.get('lines') || '').split('\n').forEach(line => {
-        const text = line.trim();
-        if (!text) return;
-        if (existing.has(text.toLowerCase())) { skipped++; return; }
-        existing.add(text.toLowerCase());
-        DB.addMotivation({ role: targetRole, text: text.slice(0, 240), author, active: true });
-        added++;
-      });
-      UI.modal.close();
-      UI.toast(added ? `${added} kutipan ditambahkan${skipped ? `, ${skipped} duplikat dilewati` : ''}.`
-        : 'Tidak ada kutipan baru untuk ditambahkan.', added ? 'success' : 'info');
-      motivRole = targetRole;
-      renderMotivasi(container);
+    const ROLE_OF = (x) => { const n = String(x || '').toLowerCase(); return /tutor|guru|pengajar/.test(n) ? 'guru' : /orang ?tua|ortu|wali/.test(n) ? 'orangtua' : /mentee|siswa|murid|pelajar/.test(n) ? 'siswa' : ''; };
+    const keyOf = (m) => (ROLE_OF(m.role) || m.role) + '|' + String(m.text || '').toLowerCase().replace(/\s+/g, ' ').trim();
+    const labels = { siswa: 'Mentee', guru: 'Tutor', orangtua: 'Orang Tua' };
+    BulkImport.open({
+      title: 'Impor Massal Kata Motivasi', subtitle: 'Excel, Word, PDF, atau teks — dapat dirapikan dengan AI', noun: 'kutipan', templateName: 'templat-kata-motivasi',
+      fields: [
+        { key: 'role', label: 'Peran', required: true, options: ['Mentee', 'Tutor', 'Orang Tua'], aliases: ['untuk', 'sasaran', 'role'] },
+        { key: 'text', label: 'Kalimat', required: true, max: 240, wide: true, aliases: ['kutipan', 'motivasi', 'kata', 'quote'] },
+        { key: 'author', label: 'Penulis', max: 80, aliases: ['sumber', 'tokoh', 'oleh'] }
+      ],
+      defaults: { role: labels[role] },
+      template: [['Mentee', 'Satu soal hari ini adalah satu langkah lebih dekat ke kampus impian.', 'Tim Rubela'], ['Tutor', 'Kesabaran Anda hari ini adalah keberanian mentee besok.', 'Tim Rubela']],
+      pastePlaceholder: 'Satu kalimat per baris. Opsional: Kalimat — Penulis',
+      lineParser: (l) => { const t = l.replace(/^[-*•\d.)\s]+/, '').trim(); if (t.length < 5) return null; const m = t.match(/^(.*?)\s+[—–-]\s+([^—–-]{2,60})$/); return { role: labels[role], text: (m ? m[1] : t).replace(/^["“]|["”]$/g, ''), author: m ? m[2] : '' }; },
+      aiSpec: '{"role": "Mentee | Tutor | Orang Tua (bila tidak disebut, pakai ' + labels[role] + ')", "text": "kalimat motivasi persis seperti di dokumen, maks. 240 karakter", "author": "penulis/tokoh bila disebut"}',
+      validate: (r) => { const k = ROLE_OF(r.role); if (!k) return 'Peran tidak dikenal'; r.role = labels[k]; const t = String(r.text || '').trim(); if (t.length < 5) return 'Kalimat terlalu pendek'; if (t.length > 240) return 'Maks. 240 karakter'; return null; },
+      dupKey: keyOf, existing: new Set(DB.getMotivations().map(keyOf)),
+      save: (rows) => DB.addMotivationsBulk(rows.map(r => ({ role: ROLE_OF(r.role), text: r.text, author: r.author }))),
+      onDone: (n) => { if (n) renderMotivasi(container); }
     });
   }
 
@@ -1758,6 +2009,7 @@
    */
   let sqFilterSubtest = '';
   let sqSearch = '';
+  let sqShown = 20;                 // daftar bank verifikasi ditampilkan bertahap
 
   function renderKeamananLogin(container) {
     const settings = DB.getSettings();
@@ -1773,8 +2025,12 @@
       bySubtest[k].total++;
       if (q.active !== false) bySubtest[k].active++;
     });
+    const lqCfg = DB.loginQuizConfig();
+    const pool = DB.loginQuizPool();
+    const poolAll = DB.loginQuizPool({ sources: QCore.LOGIN_SOURCES, levels: ['mudah', 'sedang', 'sulit'] });
+    const guardSt = Object.assign({ games: true, arena: true, assignments: true, maxViolations: 3, fullscreen: true, blockPaste: true }, settings.guardSettings || {});
     const roleOpts = [
-      { key: 'siswa', label: 'Siswa' },
+      { key: 'siswa', label: 'Mentee' },
       { key: 'guru', label: 'Tutor' },
       { key: 'orangtua', label: 'Orang Tua' },
       { key: 'admin', label: 'Admin' }
@@ -1782,7 +2038,7 @@
 
     container.innerHTML = `
       <div class="stats-grid">
-        <div class="stat-card accent-primary"><div class="label">Total Soal</div><div class="value">${all.length}</div><div class="sub">${active.length} aktif</div></div>
+        <div class="stat-card accent-primary"><div class="label">Soal Siap Pakai</div><div class="value">${pool.length}</div><div class="sub">${lqCfg.sources.length} sumber • bank verifikasi ${active.length} aktif</div></div>
         <div class="stat-card accent-${enabled ? 'success' : 'danger'}"><div class="label">Status Fitur</div><div class="value" style="font-size:20px;">${enabled ? 'Aktif' : 'Mati'}</div><div class="sub">${enabled ? roles.length + ' peran diverifikasi' : 'tidak ada verifikasi'}</div></div>
         <div class="stat-card accent-info"><div class="label">Kesempatan</div><div class="value">${attempts}</div><div class="sub">sebelum jeda 1 menit</div></div>
         <div class="stat-card accent-warning"><div class="label">Cakupan Subtest</div><div class="value">${Object.keys(bySubtest).length}</div><div class="sub">dari 7 subtest UTBK</div></div>
@@ -1790,7 +2046,7 @@
 
       <div class="card">
         <div class="card-header">
-          ${UI.secHead('🔐', 'Verifikasi Keamanan Login', 'Satu soal UTBK mudah sebelum sesi dibuat')}
+          ${UI.secHead('🔐', 'Verifikasi Keamanan Login', 'satu soal acak dari bank soal LMS sebelum sesi dibuat')}
           <label class="switch">
             <input type="checkbox" id="sqEnabled" ${enabled ? 'checked' : ''} />
             <span>Aktifkan verifikasi</span>
@@ -1815,15 +2071,45 @@
           </div>
           <div class="form-group">
             <label for="sqAttempts">Jumlah Kesempatan Menjawab</label>
-            <input type="number" id="sqAttempts" min="1" max="10" value="${attempts}" />
+            <input type="number" class="input lq-num" id="sqAttempts" min="1" max="10" value="${attempts}" />
             <div class="muted small">Setiap jawaban salah menampilkan soal baru. Bila habis, masuk dijeda 1 menit.</div>
           </div>
         </div>
-        <div class="flex-gap">
+        <div class="form-group">
+          <label>Sumber Soal (diambil otomatis)</label>
+          <div class="lq-src-grid">
+            ${QCore.LOGIN_SOURCES.map(k => { const n = poolAll.filter(x => x.src === k).length; const nOk = pool.filter(x => x.src === k).length;
+              return `<label class="pick-item lq-src ${lqCfg.sources.includes(k) ? 'is-on' : ''}"><input type="checkbox" name="sqSrc" value="${k}" ${lqCfg.sources.includes(k) ? 'checked' : ''} />
+                <span><strong>${QCore.SOURCES[k].icon} ${UI.esc(QCore.SOURCES[k].label)}</strong><small>${nOk} soal layak${n !== nOk ? ` dari ${n} (tingkat lain disaring)` : ''}${{ bank: ' • termasuk soal tugas kelas, CBT, tantangan streak & EYD', hub: ' • hanya course gratis', group: ' • hanya kuis yang sudah ditutup' }[k] || ''}</small></span></label>`; }).join('')}
+          </div>
+          <div class="muted small">Hanya soal Pilihan Ganda / Benar–Salah yang singkat, tanpa gambar, tabel, atau teks bacaan. Pilihan jawaban diacak dan kunci tidak pernah ditampilkan di gerbang login.</div>
+        </div>
+        <div class="form-group">
+          <label>Tingkat Kesulitan (selain bank verifikasi)</label>
+          <div class="lq-levels">${['mudah', 'sedang', 'sulit'].map(lv => `<label class="check-row" style="margin:0;"><input type="checkbox" name="sqLvl" value="${lv}" ${lqCfg.levels.includes(lv) ? 'checked' : ''}/> ${lv.charAt(0).toUpperCase() + lv.slice(1)}</label>`).join('')}</div>
+        </div>
+        <div class="flex-gap lq-actions">
           <button class="btn btn-primary btn-sm" id="sqSaveCfg">Simpan Pengaturan</button>
           <button class="btn btn-secondary btn-sm" id="sqTry">▶ Uji Coba Gerbang</button>
+          <span class="muted small">${pool.length} soal siap dipakai gerbang login.</span>
         </div>
-        ${active.length === 0 ? '<div class="alert alert-error mt-2" style="margin-bottom:0;">Bank soal kosong atau semua soal nonaktif — verifikasi otomatis dilewati agar pengguna tidak terkunci.</div>' : ''}
+        ${pool.length === 0 ? '<div class="alert alert-error mt-2" style="margin-bottom:0;">Belum ada soal layak dari sumber terpilih — verifikasi otomatis dilewati agar pengguna tidak terkunci.</div>' : ''}
+      </div>
+
+      <div class="card" id="guardCard">
+        <div class="card-header">${UI.secHead('🛡', 'Mode Aman (anti-curang)', 'keamanan setara ujian CBT di luar CBT')}</div>
+        <p class="muted small" style="margin-top:0;">Saat aktif, mentee mengerjakan dalam layar penuh. Pindah tab/aplikasi, keluar layar penuh, menyalin soal, klik kanan, Print Screen, dan pintasan alat pengembang dicatat sebagai pelanggaran.
+          Bila batasnya tercapai: ronde game dihentikan tanpa skor (battle dihitung kalah), sesi streak tidak dicatat, dan tutor tugas menerima laporan. Di ponsel yang tidak mendukung layar penuh, pengawasan pindah aplikasi tetap berjalan.</p>
+        <div class="lq-src-grid">
+          ${[['games', '🎮 Game Battle', 'semua ronde mentee (sendiri, battle, lawan bot)'], ['arena', '🔥 Tantangan streak & Arena', 'tantangan harian, latihan, adaptif, Reading Text, kosakata, EYD'], ['assignments', '📝 Tugas kelas', 'pilihan ganda maupun uraian']].map(([k, l, d]) =>
+            `<label class="pick-item lq-src ${guardSt[k] !== false ? 'is-on' : ''}"><input type="checkbox" name="gdArea" value="${k}" ${guardSt[k] !== false ? 'checked' : ''}/><span><strong>${l}</strong><small>${d}</small></span></label>`).join('')}
+        </div>
+        <div class="form-row mt-1">
+          <div class="form-group"><label for="gdMax">Batas pelanggaran</label><input type="number" class="input lq-num" id="gdMax" min="1" max="20" value="${Number(guardSt.maxViolations) || 3}" /></div>
+          <div class="form-group" style="align-self:flex-end;"><label class="check-row"><input type="checkbox" id="gdFs" ${guardSt.fullscreen !== false ? 'checked' : ''}/> Wajib layar penuh</label>
+            <label class="check-row"><input type="checkbox" id="gdPaste" ${guardSt.blockPaste !== false ? 'checked' : ''}/> Tugas: blokir tempel teks dari luar</label></div>
+        </div>
+        <button class="btn btn-primary btn-sm mt-1" id="gdSave">Simpan Mode Aman</button>
       </div>
 
       <div class="card">
@@ -1864,22 +2150,28 @@
       renderKeamananLogin(container);
     });
 
-    container.querySelectorAll('[name="sqRole"]').forEach(cb => cb.addEventListener('change', () => {
+    container.querySelectorAll('[name="sqRole"], [name="sqSrc"], [name="gdArea"]').forEach(cb => cb.addEventListener('change', () => {
       cb.closest('.pick-item').classList.toggle('is-on', cb.checked);
     }));
 
     document.getElementById('sqSaveCfg').addEventListener('click', () => {
       const picked = [...container.querySelectorAll('[name="sqRole"]:checked')].map(c => c.value);
       const n = Math.max(1, Math.min(10, Number(document.getElementById('sqAttempts').value) || 3));
+      const srcs = [...container.querySelectorAll('[name="sqSrc"]:checked')].map(c => c.value);
+      const lvls = [...container.querySelectorAll('[name="sqLvl"]:checked')].map(c => c.value);
+      if (!srcs.length) { UI.toast('Pilih minimal satu sumber soal.', 'error'); return; }
+      if (!lvls.length) { UI.toast('Pilih minimal satu tingkat kesulitan.', 'error'); return; }
       DB.setSetting('loginQuizRoles', picked);
       DB.setSetting('loginQuizAttempts', n);
+      DB.setSetting('loginQuizSources', srcs);
+      DB.setSetting('loginQuizLevels', lvls);
       UI.toast(picked.length ? `Pengaturan disimpan untuk ${picked.length} peran.` : 'Disimpan — tidak ada peran yang diverifikasi.', 'success');
       renderKeamananLogin(container);
     });
 
     document.getElementById('sqTry').addEventListener('click', () => {
       if (!window.LoginQuiz) { UI.toast('Modul verifikasi tidak tersedia di halaman ini.', 'error'); return; }
-      if (!DB.getActiveSecurityQuestions().length) { UI.toast('Bank soal masih kosong.', 'error'); return; }
+      if (!DB.loginQuizPool().length) { UI.toast('Belum ada soal layak dari sumber terpilih.', 'error'); return; }
       const me = (global.Dashboard && Dashboard.currentUser) || { name: 'Admin', username: '__preview__', role: 'admin' };
       LoginQuiz.open({ name: me.name, username: '__preview__', role: me.role },
         () => UI.toast('Jawaban benar — pengguna akan diteruskan ke dashboard.', 'success'),
@@ -1889,11 +2181,22 @@
     const reFilter = () => {
       sqSearch = document.getElementById('sqSearch').value;
       sqFilterSubtest = document.getElementById('sqSubtest').value;
+      sqShown = 20;
       paintSqList(container);
     };
     document.getElementById('sqSearch').addEventListener('input', reFilter);
     document.getElementById('sqSubtest').addEventListener('change', reFilter);
     document.getElementById('sqAdd').addEventListener('click', () => openSecQForm(container, null));
+    document.getElementById('gdSave').addEventListener('click', () => {
+      const areas = new Set([...container.querySelectorAll('[name="gdArea"]:checked')].map(c => c.value));
+      DB.setSetting('guardSettings', {
+        games: areas.has('games'), arena: areas.has('arena'), assignments: areas.has('assignments'),
+        maxViolations: Math.max(1, Math.min(20, Math.round(Number(document.getElementById('gdMax').value) || 3))),
+        fullscreen: document.getElementById('gdFs').checked, blockPaste: document.getElementById('gdPaste').checked
+      });
+      UI.toast('Mode Aman disimpan.', 'success');
+      renderKeamananLogin(container);
+    });
     document.getElementById('sqBulk').addEventListener('click', () => openSecQBulk(container));
 
     paintSqList(container);
@@ -1910,10 +2213,10 @@
     });
 
     box.innerHTML = rows.length === 0 ? emptyState('Tidak ada soal yang cocok.') : `
-      <p class="muted small">Menampilkan ${rows.length} soal.</p>
+      <p class="muted small">Menampilkan ${Math.min(sqShown, rows.length)} dari ${rows.length} soal.</p>
       <div class="table-wrap"><table class="table">
         <thead><tr><th>Soal</th><th>Subtest</th><th>Pilihan</th><th>Kunci</th><th>Sumber</th><th>Status</th><th>Aksi</th></tr></thead>
-        <tbody>${rows.map(x => `<tr>
+        <tbody>${rows.slice(0, sqShown).map(x => `<tr>
           <td><strong>${UI.esc(x.text)}</strong></td>
           <td>${UI.esc(x.subtest || '-')}</td>
           <td class="muted small">${(x.options || []).map((o, i) => `${String.fromCharCode(65 + i)}. ${UI.esc(o)}`).join('<br>')}</td>
@@ -1926,7 +2229,10 @@
             <button class="btn btn-sm btn-danger" data-sq-del="${x.id}">Hapus</button>
           </td>
         </tr>`).join('')}</tbody>
-      </table></div>`;
+      </table></div>
+      ${rows.length > sqShown ? `<div class="flex-gap mt-1" style="justify-content:center;"><button type="button" class="btn btn-sm btn-secondary" data-sq-more>Tampilkan ${Math.min(20, rows.length - sqShown)} soal lagi</button></div>` : ''}`;
+    const more = box.querySelector('[data-sq-more]');
+    if (more) more.addEventListener('click', () => { sqShown += 20; paintSqList(container); });
 
     box.querySelectorAll('[data-sq-edit]').forEach(b => b.addEventListener('click', () =>
       openSecQForm(container, b.dataset.sqEdit)));
@@ -2079,12 +2385,82 @@
     });
   }
 
+  /* ===== Batas ketidakhadiran per status pendidikan (bagian form Kebijakan Kehadiran) ===== */
+  function absencePolicyFields() {
+    const pol = DB.absencePolicy();
+    const row = (key, label, limit, exempt) => `<div class="abs-row">
+        <span class="abs-name">${UI.esc(label)}</span>
+        ${exempt ? '<span class="abs-exempt">Tanpa batas & tanpa sanksi</span>' : `
+        <label class="abs-on"><input type="checkbox" data-abs-on="${key}" ${limit != null ? 'checked' : ''} /> Dibatasi</label>
+        <label class="abs-max">maks.
+          <input type="number" min="0" max="999" step="1" data-abs-max="${key}" value="${limit != null ? limit : 3}" ${limit != null ? '' : 'disabled'} aria-label="Batas ketidakhadiran ${UI.esc(label)}" />
+          kali</label>`}
+      </div>`;
+    return `<fieldset class="abs-policy">
+        <legend>Batas ketidakhadiran per status pendidikan</legend>
+        <p class="muted small">Mentee yang melewati batas ditandai otomatis di Presensi → Batas & Sanksi, di AI Analytics, dan di halaman kehadirannya. Status pendidikan diisi pada data mentee.</p>
+        <div class="abs-grid">
+          ${DB.EDU_STATUSES.map(s => row(s.key, s.label, pol.limits[s.key], s.exempt)).join('')}
+          ${row('_unset', 'Status belum diisi', pol.unsetLimit, false)}
+        </div>
+        <div class="form-row">
+          <div class="form-group"><label for="absPeriod">Periode hitung</label>
+            <select id="absPeriod">
+              <option value="month" ${pol.period === 'month' ? 'selected' : ''}>Per bulan kalender (mulai dari nol tiap bulan)</option>
+              <option value="program" ${pol.period === 'program' ? 'selected' : ''}>Sepanjang program</option>
+            </select></div>
+          <div class="form-group"><span class="abs-label">Yang dihitung</span>
+            <div class="muted small" style="padding-top:8px;">Semua ketidakhadiran: <strong>alfa, izin, dan sakit</strong> dijumlahkan menjadi satu angka.</div></div>
+        </div>
+        <div class="form-row">
+          <div class="form-group"><label for="absFine">Denda (Rp)</label>
+            <input type="number" id="absFine" min="0" max="100000000" step="1000" value="${pol.fineAmount}" />
+            <div class="muted small">0 = hanya deteksi, tanpa tagihan denda.</div></div>
+          <div class="form-group"><label for="absFineMode">Cara hitung denda</label>
+            <select id="absFineMode">
+              <option value="per" ${pol.fineMode === 'per' ? 'selected' : ''}>Per ketidakhadiran di atas batas</option>
+              <option value="flat" ${pol.fineMode === 'flat' ? 'selected' : ''}>Sekali per periode</option>
+            </select></div>
+        </div>
+      </fieldset>`;
+  }
+  function bindAbsencePolicy(form) {
+    form.querySelectorAll('[data-abs-on]').forEach(cb => cb.addEventListener('change', () => {
+      const inp = form.querySelector(`[data-abs-max="${cb.dataset.absOn}"]`);
+      if (inp) inp.disabled = !cb.checked;
+    }));
+  }
+  function readAbsencePolicy(form) {
+    const lim = (key) => {
+      const on = form.querySelector(`[data-abs-on="${key}"]`);
+      if (!on || !on.checked) return { v: null };
+      const n = Number(form.querySelector(`[data-abs-max="${key}"]`).value);
+      return Number.isInteger(n) && n >= 0 && n <= 999 ? { v: n } : { error: 'Batas ketidakhadiran harus bilangan bulat 0–999.' };
+    };
+    const limits = {};
+    for (const s of DB.EDU_STATUSES) {
+      if (s.exempt) continue;
+      const r = lim(s.key);
+      if (r.error) return r;
+      limits[s.key] = r.v;
+    }
+    const unset = lim('_unset');
+    if (unset.error) return unset;
+    const fine = Number(form.querySelector('#absFine').value || 0);
+    if (!Number.isFinite(fine) || fine < 0 || fine > 100000000) return { error: 'Denda harus 0–100.000.000.' };
+    return { policy: {
+      period: form.querySelector('#absPeriod').value === 'program' ? 'program' : 'month',
+      limits, unsetLimit: unset.v,
+      fineAmount: Math.round(fine), fineMode: form.querySelector('#absFineMode').value === 'flat' ? 'flat' : 'per'
+    } };
+  }
+
   function renderSettings(container) {
     const classOpts = DB.getClassOptions();
     container.innerHTML = `
       <div class="card">
         <div class="card-header"><h3>Daftar Nama Kelas</h3></div>
-        <p class="muted small">Kelas yang tersedia di dropdown formulir siswa. Klik + untuk menambah, x untuk menghapus.</p>
+        <p class="muted small">Kelas yang tersedia di dropdown formulir mentee. Klik + untuk menambah, x untuk menghapus.</p>
         <div id="classOptList" style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px;">
           ${classOpts.map((c, i) => `<span class="badge badge-info" style="padding:6px 10px;font-size:13px;">${UI.esc(c)} <button type="button" data-rm-class="${i}" style="border:none;background:none;cursor:pointer;font-weight:700;color:var(--danger);margin-left:4px;">&times;</button></span>`).join('')}
         </div>
@@ -2165,19 +2541,15 @@
       </div>
 
       <div class="card">
-        <div class="card-header">${UI.secHead('📋', 'Kebijakan Kehadiran', 'dipakai di semua panel: admin, tutor, siswa, dan orang tua')}</div>
+        <div class="card-header">${UI.secHead('📋', 'Kebijakan Kehadiran', 'dipakai di semua panel: admin, tutor, mentee, dan orang tua')}</div>
         <form id="attPolicyForm" class="form">
           <div class="form-row">
             <div class="form-group"><label for="attThreshold">Standar minimal kehadiran (%)</label>
               <input type="number" id="attThreshold" min="0" max="100" step="1" required value="${DB.attendanceThreshold()}" />
-              <div class="muted small">Di bawah angka ini, siswa/tutor diberi peringatan.</div></div>
-            <div class="form-group"><label for="attExcused">Izin & sakit</label>
-              <select id="attExcused">
-                <option value="count" ${st.attendanceExcusedPolicy !== 'exclude' ? 'selected' : ''}>Tetap dihitung sebagai sesi (tidak hadir)</option>
-                <option value="exclude" ${st.attendanceExcusedPolicy === 'exclude' ? 'selected' : ''}>Tidak dihitung dalam total sesi</option>
-              </select></div>
+              <div class="muted small">Di bawah angka ini, mentee/tutor diberi peringatan.</div></div>
           </div>
-          <p class="muted small">Rumus: (hadir + terlambat) ÷ total sesi terlaksana × 100%. Sesi yang rencananya dibatalkan di Jadwal Kelas tidak dihitung.</p>
+          <p class="muted small">Rumus: (hadir + terlambat) ÷ total sesi terlaksana × 100%. Izin, sakit, dan alfa sama-sama dihitung <strong>tidak hadir</strong>. Sesi yang rencananya dibatalkan di Jadwal Kelas tidak dihitung.</p>
+          ${absencePolicyFields()}
           <div class="flex-gap" style="justify-content:flex-end;"><button type="submit" class="btn btn-primary btn-sm">Simpan Kebijakan</button></div>
         </form>
       </div>
@@ -2350,12 +2722,14 @@
           <button class="btn btn-danger" id="resetBtn">Reset Semua Data</button>
         </div>
       </div>`}
+      ${global.Avatars ? '<div class="card" id="avatarColorsCard"></div>' : ''}
       <div class="card">
         <div class="card-header"><h3>Tentang</h3></div>
         <p><strong>LMS Rubela</strong> v2.0 — Learning Management System berbasis web dengan fitur lengkap.</p>
         <p class="muted small">Dibuat dengan HTML, CSS, dan JavaScript murni.</p>
       </div>
     `;
+    if (global.Avatars) Avatars.renderAdmin(document.getElementById('avatarColorsCard'));
     // Class management
     document.getElementById('addClassBtn').addEventListener('click', () => {
       const inp = document.getElementById('newClassName');
@@ -2570,13 +2944,16 @@
       }
     }));
 
+    bindAbsencePolicy(document.getElementById('attPolicyForm'));
     document.getElementById('attPolicyForm').addEventListener('submit', (e) => {
       e.preventDefault();
       const t = Number(document.getElementById('attThreshold').value);
       if (!Number.isFinite(t) || t < 0 || t > 100) { UI.toast('Standar kehadiran harus 0–100.', 'error'); return; }
+      const abs = readAbsencePolicy(document.getElementById('attPolicyForm'));
+      if (abs.error) { UI.toast(abs.error, 'error'); return; }
       DB.setSetting('attendanceThreshold', Math.round(t));
-      DB.setSetting('attendanceExcusedPolicy', document.getElementById('attExcused').value === 'exclude' ? 'exclude' : 'count');
-      UI.toast('Kebijakan kehadiran disimpan.', 'success');
+      DB.setSetting('absencePolicy', abs.policy);
+      UI.toast('Kebijakan kehadiran & batas ketidakhadiran disimpan.', 'success');
     });
     document.getElementById('bdPolicyForm').addEventListener('submit', (e) => {
       e.preventDefault();
@@ -2840,31 +3217,73 @@
     const sumG = DB.attendanceSummary(allAtt.filter(a => a.role === 'guru'));
     const todayCount = allAtt.filter(a => a.date === UI.todayYMD()).length;
     const threshold = DB.attendanceThreshold();
+    const overNow = DB.absenceReport().filter(r => r.exceeded && (r.student.status || 'Aktif') === 'Aktif').length;
 
     container.innerHTML = `
       <div class="stats-grid">
-        <div class="stat-card accent-success"><div class="label">Kehadiran Siswa</div><div class="value">${sumS.pct}%</div><div class="sub">${sumS.present}/${sumS.sessions} sesi • standar ${threshold}%</div></div>
-        <div class="stat-card accent-primary"><div class="label">Kehadiran Guru</div><div class="value">${sumG.pct}%</div><div class="sub">${sumG.present}/${sumG.sessions} sesi</div></div>
+        <div class="stat-card accent-success"><div class="label">Kehadiran Mentee</div><div class="value">${sumS.pct}%</div><div class="sub">${sumS.present}/${sumS.sessions} sesi • ${sumS.absent} tidak hadir • standar ${threshold}%</div></div>
+        <div class="stat-card accent-primary"><div class="label">Kehadiran Tutor</div><div class="value">${sumG.pct}%</div><div class="sub">${sumG.present}/${sumG.sessions} sesi</div></div>
         <div class="stat-card accent-warning"><div class="label">Total Record</div><div class="value">${allAtt.length}</div><div class="sub">${sumS.cancelled + sumG.cancelled} pada sesi dibatalkan</div></div>
         <div class="stat-card accent-danger"><div class="label">Tercatat Hari Ini</div><div class="value">${todayCount}</div><div class="sub">${UI.fmtYMD(UI.todayYMD())}</div></div>
       </div>
 
       <div class="subtabs">
         <button class="subtab-btn active" data-stab="ambil">📝 Ambil Presensi</button>
-        <button class="subtab-btn" data-stab="siswa">Rekap Siswa</button>
-        <button class="subtab-btn" data-stab="guru">Rekap Guru</button>
+        <button class="subtab-btn" data-stab="siswa">Rekap Mentee</button>
+        <button class="subtab-btn" data-stab="guru">Rekap Tutor</button>
         <button class="subtab-btn" data-stab="log">Log Presensi</button>
+        <button class="subtab-btn" data-stab="batas">Batas & Sanksi${overNow ? ` <span class="tab-count">${overNow}</span>` : ''}</button>
       </div>
 
       <div id="attBox"></div>
     `;
     let currentTab = 'ambil';
+    let absMonth = UI.todayYMD().slice(0, 7);
     let takeCourseId = courses.length ? courses[0].id : '';
 
     const openPerson = (u, role) => {
       if (!u) return;
       UI.modal.open(`Kehadiran ${u.name}`, '<div id="aiPersonModal" class="ai-modal"></div>');
       AttendanceInsights.renderPersonal({ container: document.getElementById('aiPersonModal'), user: u, role, title: `Persentase Kehadiran ${role === 'guru' ? 'Mengajar' : ''}`.trim() });
+    };
+
+    /** Ubah status & catatan satu catatan presensi dari Log. */
+    const openAttEdit = (id) => {
+      const rec = DB.getAttendance().find(a => a.id === id);
+      if (!rec) return;
+      const u = DB.getUser(rec.userId);
+      const c = DB.getCourse(rec.courseId);
+      UI.modal.open('Ubah Presensi', `
+        <form id="attEditForm" class="form">
+          <div class="pf-course"><span><strong>${UI.esc(u ? u.name : '-')}</strong>
+            <span class="pf-course-sched">${UI.esc(c ? DB.courseTitle(c) : '-')} • ${UI.esc(UI.fmtYMD(rec.date))}</span></span></div>
+          <div class="form-group"><label>Status</label>
+            <div class="att-pills" role="radiogroup" aria-label="Status presensi">
+              ${DB.ATT_STATUSES.map(s => `<button type="button" role="radio" aria-checked="${rec.status === s.key}" class="att-pill p-${s.key} ${rec.status === s.key ? 'is-on' : ''}" data-status="${s.key}"><span class="dot"></span>${s.label}</button>`).join('')}
+            </div></div>
+          <div class="form-group"><label for="aeNote">Catatan</label><input id="aeNote" maxlength="500" value="${UI.esc(rec.note || '')}" /></div>
+          <div class="pf-actions"><span></span><div class="pf-actions-r">
+            <button type="button" class="btn btn-secondary" id="aeCancel">Batal</button>
+            <button type="submit" class="btn btn-primary">Simpan</button></div></div>
+        </form>`);
+      const form = document.getElementById('attEditForm');
+      let status = rec.status;
+      form.addEventListener('click', (e) => {
+        const b = e.target.closest('[data-status]');
+        if (!b) return;
+        status = b.dataset.status;
+        form.querySelectorAll('[data-status]').forEach(x => { x.classList.toggle('is-on', x === b); x.setAttribute('aria-checked', String(x === b)); });
+      });
+      document.getElementById('aeCancel').addEventListener('click', () => UI.modal.close());
+      form.addEventListener('submit', (e) => {
+        e.preventDefault();
+        try {
+          DB.updateAttendance(rec.id, { status, note: document.getElementById('aeNote').value.trim() }, user);
+        } catch (err) { UI.toast(err.message, 'error'); return; }
+        UI.modal.close();
+        UI.toast('Presensi diperbarui.');
+        render();
+      });
     };
 
     const render = () => {
@@ -2902,8 +3321,8 @@
             return [u ? u.name : '', u ? u.username : '', c ? DB.courseTitle(c) : '', DB.attStatusMeta(a.status).label, a.note, a.date, UI.fmtYMD(a.date), a.role]; },
           filters: [
             { key: 'course', label: 'Semua kelas', get: a => a.courseId, options: courses.map(c => ({ value: c.id, label: DB.courseTitle(c) })) },
-            { key: 'role', label: 'Semua peran', get: a => a.role, options: [{ value: 'siswa', label: 'Siswa' }, { value: 'guru', label: 'Guru' }] },
-            { key: 'status', label: 'Semua status', get: a => a.status, options: DB.ATT_STATUSES.map(st => ({ value: st.key, label: st.label })) }
+            { key: 'role', label: 'Semua peran', get: a => a.role, options: [{ value: 'siswa', label: 'Mentee' }, { value: 'guru', label: 'Tutor' }] },
+            { key: 'status', label: 'Semua status', get: AttendanceInsights.statusFilterValue, options: AttendanceInsights.statusFilterOptions() }
           ],
           dateRange: a => a.date,
           sorts: [
@@ -2913,23 +3332,46 @@
           pageSize: 25,
           empty: 'Belum ada log.',
           render: (rows, ctx) => `<div class="table-wrap"><table class="table">
-            <thead><tr><th>Tanggal</th><th>Peran</th><th>Nama</th><th>Kelas</th><th>Status</th><th>Catatan</th></tr></thead>
+            <thead><tr><th>Tanggal</th><th>Peran</th><th>Nama</th><th>Kelas</th><th>Status</th><th>Catatan</th><th>Dicatat oleh</th><th>Aksi</th></tr></thead>
             <tbody>${rows.map(a => {
               const u = DB.getUser(a.userId);
               const c = DB.getCourse(a.courseId);
+              const pl = a.planId ? DB.getClassPlan(a.planId) : null;
+              const by = a.markedBy ? DB.getUser(a.markedBy) : null;
               return `<tr>
-                <td>${UI.fmtYMD(a.date)}${DB.isCancelledSession(a.courseId, a.date) ? ' <span class="badge badge-gray">dibatalkan</span>' : ''}</td>
-                <td><span class="badge ${a.role === 'guru' ? 'badge-info' : 'badge-gray'}">${UI.esc(a.role.toUpperCase())}</span></td>
+                <td>${UI.fmtYMD(a.date)}${pl && pl.time ? `<div class="muted small">${UI.esc(Jadwal.planTimeLabel(pl))}</div>` : ''}${DB.isCancelledSession(a.courseId, a.date) ? ' <span class="badge badge-gray">dibatalkan</span>' : ''}</td>
+                <td><span class="badge ${a.role === 'guru' ? 'badge-info' : 'badge-gray'}">${UI.esc((Auth.ROLE_LABELS[a.role] || a.role).toUpperCase())}</span></td>
                 <td><strong>${ctx.highlight(u ? u.name : '-')}</strong></td>
                 <td>${ctx.highlight(c ? DB.courseTitle(c) : '-')}</td>
                 <td>${AttendanceInsights.statusBadge(a.status)}</td>
                 <td class="muted small">${ctx.highlight(a.note || '-')}</td>
+                <td class="muted small">${UI.esc(by ? by.name : '-')}${a.markedAt ? `<div>${UI.esc(UI.fmtDateTime(a.markedAt))}</div>` : ''}</td>
+                <td class="actions">${UI.actionMenu([
+                  { label: 'Ubah status', icon: '✏️', attrs: `data-att-edit="${UI.esc(a.id)}"` },
+                  { label: 'Hapus', icon: '🗑️', danger: true, attrs: `data-att-del="${UI.esc(a.id)}"` }
+                ], 'Aksi presensi')}</td>
               </tr>`;
             }).join('')}</tbody>
           </table></div>`
         });
+        // Satu pendengar (properti) agar halaman yang digambar ulang tidak menumpuk pendengar.
+        box.querySelector('#attLog').onclick = (e) => {
+          const ed = e.target.closest('[data-att-edit]');
+          const del = e.target.closest('[data-att-del]');
+          if (ed) openAttEdit(ed.dataset.attEdit);
+          if (del) {
+            const rec = DB.getAttendance().find(a => a.id === del.dataset.attDel);
+            const u = rec && DB.getUser(rec.userId);
+            if (!rec || !UI.confirmDialog(`Hapus presensi ${u ? u.name : ''} pada ${UI.fmtYMD(rec.date)}?`)) return;
+            DB.deleteAttendance(rec.id);
+            UI.toast('Presensi dihapus.', 'success', { label: 'Urungkan', onClick: () => { DB.restoreAttendance(rec); render(); } });
+            render();
+          }
+        };
         return;
       }
+
+      if (currentTab === 'batas') { paintAbsence(box); return; }
 
       // Rekap per orang: rumus tunggal DB.attendanceSummary + grafik & peringatan ambang.
       const role = currentTab; // 'siswa' | 'guru'
@@ -2939,6 +3381,97 @@
         role,
         courses,
         onOpen: (u) => openPerson(u, role)
+      });
+    };
+
+    /** Batas ketidakhadiran per status pendidikan: deteksi otomatis + tagihan denda. */
+    const paintAbsence = (box) => {
+      const pol = DB.absencePolicy();
+      const report = DB.absenceReport(absMonth).filter(r => (r.student.status || 'Aktif') !== 'Dikeluarkan');
+      const fineOf = (r) => DB.getPayment(DB.absenceFineId(r));
+      const state = (r) => (r.exempt || r.limit == null ? 'free' : (r.exceeded ? 'over' : (r.atLimit ? 'limit' : 'ok')));
+      const STATE = { over: ['is-over', 'Melewati batas'], limit: ['is-limit', 'Tepat di batas'], ok: ['is-ok', 'Aman'], free: ['', 'Tanpa batas'] };
+      const toBill = report.filter(r => r.exceeded && r.fine > 0 && (!fineOf(r) || (fineOf(r).status === 'pending' && Number(fineOf(r).amount) !== r.fine)));
+      const n = (k) => report.filter(r => state(r) === k).length;
+      const unset = report.filter(r => !r.eduStatus).length;
+      box.innerHTML = `
+        <div class="card">
+          <div class="card-header">${UI.secHead('⏰', 'Batas Ketidakhadiran & Sanksi', `semua ketidakhadiran (izin, sakit, alfa) • ${pol.period === 'program' ? 'sepanjang program' : 'per bulan'}`)}
+            <button type="button" class="btn btn-sm btn-secondary" id="absGoSettings">Atur batas</button></div>
+          <div class="abs-toolbar">
+            ${pol.period === 'month' ? `<label class="abs-month">Bulan <input type="month" id="absMonth" value="${UI.esc(absMonth)}" max="${UI.todayYMD().slice(0, 7)}" /></label>` : '<span class="muted small">Periode: sepanjang program</span>'}
+            <div class="abs-sum">
+              <span class="abs-pill is-over">${n('over')} melewati batas</span>
+              <span class="abs-pill is-limit">${n('limit')} tepat di batas</span>
+              <span class="abs-pill">${n('free')} tanpa batas</span>
+              ${unset ? `<span class="abs-pill">${unset} status pendidikan belum diisi</span>` : ''}
+            </div>
+            ${pol.fineAmount > 0
+              ? `<button type="button" class="btn btn-sm btn-primary" id="absBillAll" ${toBill.length ? '' : 'disabled'}>Buat tagihan denda (${toBill.length})</button>`
+              : '<span class="muted small">Denda Rp0: hanya deteksi. Isi nominal denda di Pengaturan untuk membuat tagihan.</span>'}
+          </div>
+          <div id="absSearch"></div>
+        </div>`;
+      box.querySelector('#absGoSettings').addEventListener('click', () => Dashboard.navigate('settings'));
+      const mi = box.querySelector('#absMonth');
+      if (mi) mi.addEventListener('change', () => { if (/^\d{4}-\d{2}$/.test(mi.value)) { absMonth = mi.value; paintAbsence(box); } });
+      const bill = (rows) => {
+        let made = 0, changed = 0;
+        rows.forEach(r => { const res = DB.issueAbsenceFine(r); if (res.created) made++; else if (res.changed) changed++; });
+        UI.toast(`${made} tagihan denda dibuat${changed ? `, ${changed} diperbarui` : ''}. Mentee & orang tua mendapat notifikasi.`, 'success');
+        paintAbsence(box);
+      };
+      const billAll = box.querySelector('#absBillAll');
+      if (billAll) billAll.addEventListener('click', () => {
+        if (!toBill.length || !UI.confirmDialog(`Buat/perbarui tagihan denda untuk ${toBill.length} mentee yang melewati batas ${DB.absencePeriodLabel(DB.absencePeriodKey(absMonth))}?`)) return;
+        bill(toBill);
+      });
+      DataSearch.mount({
+        container: box.querySelector('#absSearch'),
+        items: report,
+        stateKey: 'admin-absence',
+        placeholder: 'Cari nama, username, atau kelas utama…',
+        fields: r => [r.student.name, r.student.username, r.student.kelas, r.eduLabel],
+        filters: [
+          { key: 'state', label: 'Semua kondisi', get: state, options: Object.keys(STATE).map(k => ({ value: k, label: STATE[k][1] })) },
+          { key: 'edu', label: 'Semua status pendidikan', get: r => r.eduStatus || 'none',
+            options: DB.EDU_STATUSES.map(s => ({ value: s.key, label: s.label })).concat([{ value: 'none', label: 'Belum diisi' }]) }
+        ],
+        sorts: [
+          { key: 'over', label: 'Paling banyak tidak hadir', cmp: (a, b) => (b.over - a.over) || (b.count - a.count) || a.student.name.localeCompare(b.student.name) },
+          { key: 'name', label: 'Nama A–Z', cmp: (a, b) => a.student.name.localeCompare(b.student.name) }
+        ],
+        pageSize: 25,
+        empty: 'Belum ada mentee.',
+        render: (rows, ctx) => `<div class="table-wrap"><table class="table">
+          <thead><tr><th>Mentee</th><th>Status Pendidikan</th><th>Ketidakhadiran</th><th>Kondisi</th><th>Denda</th><th>Aksi</th></tr></thead>
+          <tbody>${rows.map(r => {
+            const s = STATE[state(r)];
+            const f = fineOf(r);
+            const fineCell = f ? `<span class="badge ${f.status === 'lunas' ? 'badge-success' : (f.status === 'pending' ? 'badge-warning' : 'badge-gray')}">${UI.esc(f.status)}</span> ${UI.fmtRp(f.amount)}`
+              : (r.exceeded && r.fine > 0 ? `<span class="muted small">${UI.fmtRp(r.fine)} belum ditagih</span>` : '<span class="muted small">-</span>');
+            return `<tr>
+              <td><strong>${ctx.highlight(r.student.name)}</strong><div class="muted small">${ctx.highlight(r.student.kelas || '-')}</div></td>
+              <td>${r.eduStatus ? `<span class="edu-chip edu-${r.eduStatus}">${UI.esc(DB.eduStatusMeta(r.eduStatus).short)}</span>` : '<span class="muted small">Belum diisi</span>'}</td>
+              <td class="nowrap"><strong>${r.count}×</strong>${r.limit != null ? ` <span class="muted small">/ batas ${r.limit}×</span>` : ''}${r.count ? `<div class="att-abs-det">${UI.esc(DB.absentBreakdown(r.byStatus))}</div>` : ''}
+                ${r.records.length ? `<div class="muted small">terakhir ${UI.esc(UI.fmtYMD(r.records[r.records.length - 1].date))}</div>` : ''}</td>
+              <td><span class="abs-pill ${s[0]}">${s[1]}${r.exceeded ? ` +${r.over}` : ''}</span></td>
+              <td class="nowrap">${fineCell}</td>
+              <td class="actions">
+                <button type="button" class="btn btn-sm btn-secondary" data-abs-view="${UI.esc(r.studentId)}">Rincian</button>
+                ${r.exceeded && r.fine > 0 && (!f || (f.status === 'pending' && Number(f.amount) !== r.fine)) ? `<button type="button" class="btn btn-sm btn-primary" data-abs-bill="${UI.esc(r.studentId)}">${f ? 'Perbarui denda' : 'Buat denda'}</button>` : ''}
+                <button type="button" class="btn btn-sm btn-ghost" data-abs-edit="${UI.esc(r.studentId)}">Ubah status</button>
+              </td>
+            </tr>`;
+          }).join('')}</tbody></table></div>`,
+        onPaint: (host) => {
+          host.querySelectorAll('[data-abs-view]').forEach(b => b.addEventListener('click', () => openPerson(DB.getUser(b.dataset.absView), 'siswa')));
+          host.querySelectorAll('[data-abs-edit]').forEach(b => b.addEventListener('click', () => openUserForm('siswa', b.dataset.absEdit, { onSaved: () => paintAbsence(box) })));
+          host.querySelectorAll('[data-abs-bill]').forEach(b => b.addEventListener('click', () => {
+            const r = report.find(x => x.studentId === b.dataset.absBill);
+            if (r) bill([r]);
+          }));
+        }
       });
     };
 
@@ -3089,15 +3622,15 @@
 
   function renderParents(container) {
     const parents = DB.getParents();
-    const students = DB.getUsers().filter(u => u.role === 'siswa');
+    const students = DB.getUsers().filter(u => u.role === 'siswa' && (u.status || 'Aktif') !== 'Dikeluarkan');
     const linkedIds = new Set(parents.flatMap(p => p.childIds || []));
     const unlinked = students.filter(s => !linkedIds.has(s.id));
 
     container.innerHTML = `
       <div class="stats-grid">
         <div class="stat-card accent-primary"><div class="label">Akun Orang Tua</div><div class="value">${parents.length}</div></div>
-        <div class="stat-card accent-success"><div class="label">Siswa Terpantau</div><div class="value">${linkedIds.size}</div><div class="sub">dari ${students.length} siswa</div></div>
-        <div class="stat-card accent-warning"><div class="label">Belum Terhubung</div><div class="value">${unlinked.length}</div><div class="sub">siswa tanpa akun wali</div></div>
+        <div class="stat-card accent-success"><div class="label">Mentee Terpantau</div><div class="value">${linkedIds.size}</div><div class="sub">dari ${students.length} mentee</div></div>
+        <div class="stat-card accent-warning"><div class="label">Belum Terhubung</div><div class="value">${unlinked.length}</div><div class="sub">mentee tanpa akun wali</div></div>
       </div>
 
       <div class="card">
@@ -3108,6 +3641,8 @@
             <label class="btn btn-sm btn-secondary" style="cursor:pointer;">Import Excel
               <input type="file" id="importParentFile" accept=".xlsx,.xls,.csv" style="display:none;" />
             </label>
+            <button class="btn btn-sm btn-secondary" id="pwViewParentBtn" title="Lihat password akun (perlu password admin)">🔑 Lihat Password</button>
+            <button class="btn btn-sm btn-secondary" id="bulkParentBtn" title="Buat banyak akun orang tua sekaligus">⚡ Tambah Massal</button>
             <button class="btn btn-primary btn-sm" id="addParentBtn">+ Tambah Orang Tua</button>
           </div>
         </div>
@@ -3116,7 +3651,7 @@
           <p class="muted small" style="margin:8px 0 0;">
             Kolom yang dikenali: <strong>Nama</strong>, <strong>Username</strong>, <strong>Password</strong>,
             <strong>Email</strong>, <strong>Telepon</strong>, <strong>Hubungan</strong> (Ayah/Ibu/Wali),
-            dan <strong>Username Anak</strong> (username siswa, pisahkan dengan koma bila lebih dari satu).
+            dan <strong>Username Anak</strong> (username mentee, pisahkan dengan koma bila lebih dari satu).
             Baris dengan username yang sudah ada akan dilewati. Bila Password kosong, dipakai <code>password123</code>.
           </p>
         </details>
@@ -3125,7 +3660,7 @@
 
       ${unlinked.length ? `
       <div class="card">
-        <div class="card-header">${UI.secHead('🔗', 'Siswa Belum Punya Akun Wali', 'Buat akun orang tua lalu hubungkan')}</div>
+        <div class="card-header">${UI.secHead('🔗', 'Mentee Belum Punya Akun Wali', 'Buat akun orang tua lalu hubungkan')}</div>
         <div class="flex-gap">
           ${unlinked.map(s => `<span class="badge badge-gray" style="padding:6px 10px;font-size:12px;">${UI.esc(s.name)} • ${UI.esc(s.kelas || '-')}</span>`).join('')}
         </div>
@@ -3133,6 +3668,8 @@
     `;
 
     document.getElementById('addParentBtn').addEventListener('click', () => openParentForm(container));
+    document.getElementById('bulkParentBtn').addEventListener('click', () => Accounts.openBulk('orangtua', { onDone: () => renderParents(container) }));
+    document.getElementById('pwViewParentBtn').addEventListener('click', () => Accounts.openPasswords('orangtua'));
     DataSearch.mount({
       container: container.querySelector('#parentSearch'),
       items: parents,
@@ -3177,7 +3714,7 @@
         box.querySelectorAll('[data-edit-parent]').forEach(b => b.addEventListener('click', () => openParentForm(container, b.dataset.editParent)));
         box.querySelectorAll('[data-link-child]').forEach(b => b.addEventListener('click', () => openLinkChildModal(container, b.dataset.linkChild)));
         box.querySelectorAll('[data-del-parent]').forEach(b => b.addEventListener('click', () => {
-          if (!UI.confirmDialog('Hapus akun orang tua ini? Data siswa tidak akan terhapus.')) return;
+          if (!UI.confirmDialog('Hapus akun orang tua ini? Data mentee tidak akan terhapus.')) return;
           DB.deleteUser(b.dataset.delParent);
           UI.toast('Akun orang tua dihapus.');
           renderParents(container);
@@ -3291,12 +3828,12 @@
     const inputName = o.name || 'childIds';
     const idPrefix = o.idPrefix || 'pick';
     if (students.length === 0) {
-      return `<div class="pick-wrap"><div class="pick-empty">Belum ada siswa terdaftar.</div></div>`;
+      return `<div class="pick-wrap"><div class="pick-empty">Belum ada mentee terdaftar.</div></div>`;
     }
     return `
       <div class="pick-wrap" id="${idPrefix}Wrap">
         <div class="pick-toolbar">
-          <input type="search" class="pick-search" id="${idPrefix}Search" placeholder="Cari nama, username, atau kelas siswa..." autocomplete="off" />
+          <input type="search" class="pick-search" id="${idPrefix}Search" placeholder="Cari nama, username, atau kelas mentee..." autocomplete="off" />
           <span class="pick-count" id="${idPrefix}Count">${selectedSet.size} dipilih</span>
         </div>
         <div class="pick-list" id="${idPrefix}List">
@@ -3305,7 +3842,7 @@
             const hay = `${s.name} ${s.username || ''} ${s.kelas || ''} ${s.targetUniv || ''}`.toLowerCase();
             return `<label class="pick-item ${on ? 'is-checked' : ''}" data-hay="${UI.esc(hay)}">
               <input type="checkbox" name="${inputName}" value="${s.id}" ${on ? 'checked' : ''} />
-              <span class="pick-av">${UI.initials(s.name)}</span>
+              <span class="pick-av">${AV(s)}</span>
               <span class="pick-main">
                 <span class="pick-name">${UI.esc(s.name)}</span>
                 <span class="pick-meta">@${UI.esc(s.username || '-')} • ${UI.esc(s.kelas || 'tanpa kelas')}${s.targetUniv ? ' • ' + UI.esc(s.targetUniv) : ''}</span>
@@ -3313,10 +3850,10 @@
               <span class="badge ${(s.status || 'Aktif') === 'Aktif' ? 'badge-success' : 'badge-gray'} pick-tag">${UI.esc(s.status || 'Aktif')}</span>
             </label>`;
           }).join('')}
-          <div class="pick-empty hidden" id="${idPrefix}NoMatch">Tidak ada siswa yang cocok dengan pencarian.</div>
+          <div class="pick-empty hidden" id="${idPrefix}NoMatch">Tidak ada mentee yang cocok dengan pencarian.</div>
         </div>
         <div class="pick-foot">
-          <span id="${idPrefix}Info">${students.length} siswa tersedia</span>
+          <span id="${idPrefix}Info">${students.length} mentee tersedia</span>
           <div class="flex-gap">
             <button type="button" class="btn btn-secondary" data-pick-all="${idPrefix}">Pilih Semua</button>
             <button type="button" class="btn btn-secondary" data-pick-none="${idPrefix}">Kosongkan</button>
@@ -3380,7 +3917,8 @@
   function openParentForm(container, editId) {
     const editing = editId ? DB.getUser(editId) : null;
     const RELATIONS = ['Ayah', 'Ibu', 'Wali', 'Kakak', 'Lainnya'];
-    const students = DB.getUsers().filter(u => u.role === 'siswa');
+    // Mentee yang dikeluarkan tidak dapat ditautkan lagi ke orang tua.
+    const students = DB.getUsers().filter(u => u.role === 'siswa' && (u.status || 'Aktif') !== 'Dikeluarkan');
     const selected = new Set(editing?.childIds || []);
 
     const body = `
@@ -3403,11 +3941,12 @@
           </div>
         </div>
         <div class="form-group">
-          <label>Anak / Siswa yang Dipantau</label>
+          <label>Anak / Mentee yang Dipantau</label>
           ${studentPickerHtml(students, selected, { name: 'childIds', idPrefix: 'pf' })}
         </div>
         <div class="form-group"><label>Password ${editing ? '(kosongkan jika tidak diubah)' : ''}</label>
-          <input type="password" name="password" ${editing ? '' : 'required minlength="6"'} /></div>
+          <input type="password" name="password" ${editing ? '' : 'required minlength="6"'} />
+          ${editing ? `<button type="button" class="btn btn-sm btn-secondary mt-1" data-pw-view="${UI.esc(editing.id)}">🔑 Lihat password saat ini</button>` : ''}</div>
         <div id="parentFormError" class="alert alert-error hidden"></div>
         <div class="flex-gap" style="justify-content:flex-end;">
           <button type="button" class="btn btn-secondary" id="cancelBtn">Batal</button>
@@ -3417,6 +3956,7 @@
 
     UI.modal.open(editing ? 'Edit Orang Tua / Wali' : 'Tambah Orang Tua / Wali', body);
     bindStudentPicker('pf');
+    bindPwView();
     document.getElementById('cancelBtn').addEventListener('click', () => UI.modal.close());
     document.getElementById('parentForm').addEventListener('submit', (e) => {
       e.preventDefault();
@@ -3459,11 +3999,11 @@
 
   function openLinkChildModal(container, parentId) {
     const parent = DB.getUser(parentId);
-    const students = DB.getUsers().filter(u => u.role === 'siswa');
+    const students = DB.getUsers().filter(u => u.role === 'siswa' && (u.status || 'Aktif') !== 'Dikeluarkan');
     const selected = new Set(parent.childIds || []);
     const body = `
-      <div class="muted small mb-2">Pilih siswa yang dapat dipantau oleh <strong>${UI.esc(parent.name)}</strong>.
-      Gunakan kolom pencarian untuk menemukan siswa dengan cepat.</div>
+      <div class="muted small mb-2">Pilih mentee yang dapat dipantau oleh <strong>${UI.esc(parent.name)}</strong>.
+      Gunakan kolom pencarian untuk menemukan mentee dengan cepat.</div>
       ${studentPickerHtml(students, selected, { name: 'cid', idPrefix: 'lk' })}
       <div class="flex-gap mt-2" style="justify-content:flex-end;">
         <button type="button" class="btn btn-secondary" id="cancelBtn">Batal</button>
@@ -3526,7 +4066,7 @@
         </div>
 
         <div class="card">
-          <div class="card-header">${UI.secHead('📊', 'Rincian Pemasukan per Jenis', 'SPP, pendaftaran, denda siswa, dan pemasukan lain')}</div>
+          <div class="card-header">${UI.secHead('📊', 'Rincian Pemasukan per Jenis', 'SPP, pendaftaran, denda mentee, dan pemasukan lain')}</div>
           <div class="kind-grid">
             ${DB.PAYMENT_KINDS.map(k => {
               const v = byKind[k.key] || { lunas: 0, pending: 0, count: 0 };
@@ -3548,7 +4088,7 @@
         <div class="subtabs">
           <button class="subtab-btn active" data-ftab="income">Pemasukan (${payments.length})</button>
           <button class="subtab-btn" data-ftab="expense">Pengeluaran (${expenses.length})</button>
-          <button class="subtab-btn" data-ftab="salary">Gaji Guru (${salaries.length})</button>
+          <button class="subtab-btn" data-ftab="salary">Gaji Tutor (${salaries.length})</button>
         </div>
         <div id="finBox"></div>
       `;
@@ -3572,7 +4112,7 @@
       box.innerHTML = `
         <div class="card">
           <div class="card-header">
-            ${UI.secHead('💵', `Pemasukan (${payments.length})`, 'SPP, pendaftaran, denda siswa, dan pemasukan lain')}
+            ${UI.secHead('💵', `Pemasukan (${payments.length})`, 'SPP, pendaftaran, denda mentee, dan pemasukan lain')}
             <button class="btn btn-primary btn-sm" id="addPayBtn">+ Tambah Pemasukan</button>
           </div>
           <div id="paySearch"></div>
@@ -3584,7 +4124,7 @@
         container: box.querySelector('#paySearch'),
         items: payments,
         stateKey: 'admin-fin-income',
-        placeholder: 'Cari nama siswa, ID transaksi, kelas, metode, alasan denda, atau catatan…',
+        placeholder: 'Cari nama mentee, ID transaksi, kelas, metode, alasan denda, atau catatan…',
         fields: p => { const st = DB.getUser(p.studentId); const c = p.courseId ? DB.getCourse(p.courseId) : null;
           return [st ? st.name : '', st ? st.username : '', p.id, c ? DB.courseTitle(c) : 'Umum', DB.paymentKindMeta(DB.paymentKind(p)).label,
             p.method, p.status, p.note, p.fineReason, String(p.amount || 0), UI.fmtDate(p.paidAt || p.createdAt)]; },
@@ -3603,7 +4143,7 @@
         pageSize: 20,
         empty: 'Belum ada pemasukan.',
         render: (rows, ctx) => `<div class="table-wrap"><table class="table">
-            <thead><tr><th>Tanggal</th><th>Siswa</th><th>Jenis</th><th>Kelas</th><th>Jumlah</th><th>Metode</th><th>Status</th><th>Catatan</th><th>Aksi</th></tr></thead>
+            <thead><tr><th>Tanggal</th><th>Mentee</th><th>Jenis</th><th>Kelas</th><th>Jumlah</th><th>Metode</th><th>Status</th><th>Catatan</th><th>Aksi</th></tr></thead>
             <tbody>${rows.map(p => {
               const st = DB.getUser(p.studentId);
               const c = p.courseId ? DB.getCourse(p.courseId) : null;
@@ -3644,9 +4184,9 @@
       const body = `
         <form id="payForm" class="form">
           <div class="form-row">
-            <div class="form-group"><label>Siswa</label>
+            <div class="form-group"><label>Mentee</label>
               <select name="studentId" required>
-                <option value="">-- Pilih Siswa --</option>
+                <option value="">-- Pilih Mentee --</option>
                 ${students.map(s => `<option value="${s.id}" ${editing?.studentId === s.id ? 'selected' : ''}>${UI.esc(s.name)}</option>`).join('')}
               </select>
             </div>
@@ -3838,7 +4378,7 @@
       const gurus = DB.getUsers().filter(u => u.role === 'guru');
       box.innerHTML = `
         <div class="card">
-          <div class="card-header"><h3>Gaji / Honor Guru (${salaries.length})</h3>
+          <div class="card-header"><h3>Gaji / Honor Tutor (${salaries.length})</h3>
             <button class="btn btn-primary btn-sm" id="addSalBtn">+ Catat Gaji</button></div>
           <div id="salSearch"></div>
         </div>
@@ -3848,10 +4388,10 @@
         container: box.querySelector('#salSearch'),
         items: salaries,
         stateKey: 'admin-fin-salary',
-        placeholder: 'Cari nama guru, periode, atau catatan…',
+        placeholder: 'Cari nama tutor, periode, atau catatan…',
         fields: x => { const g = DB.getUser(x.teacherId); return [g ? g.name : '', g ? g.username : '', x.period, x.status, x.note, String(x.amount || 0)]; },
         filters: [
-          { key: 'teacher', label: 'Semua guru', get: x => x.teacherId, options: gurus.map(g => ({ value: g.id, label: g.name })) },
+          { key: 'teacher', label: 'Semua tutor', get: x => x.teacherId, options: gurus.map(g => ({ value: g.id, label: g.name })) },
           { key: 'status', label: 'Semua status', get: x => x.status === 'dibayar' ? 'dibayar' : 'pending',
             options: [{ value: 'dibayar', label: 'Dibayar' }, { value: 'pending', label: 'Pending' }] },
           { key: 'period', label: 'Semua periode', get: x => x.period || '',
@@ -3864,7 +4404,7 @@
         pageSize: 20,
         empty: 'Belum ada data gaji.',
         render: (rows, ctx) => `<div class="table-wrap"><table class="table">
-            <thead><tr><th>Periode</th><th>Guru</th><th>Jumlah</th><th>Status</th><th>Dibayar</th><th>Catatan</th><th>Aksi</th></tr></thead>
+            <thead><tr><th>Periode</th><th>Tutor</th><th>Jumlah</th><th>Status</th><th>Dibayar</th><th>Catatan</th><th>Aksi</th></tr></thead>
             <tbody>${rows.map(x => {
               const g = DB.getUser(x.teacherId);
               return `<tr>
@@ -3900,9 +4440,9 @@
       const body = `
         <form id="salForm" class="form">
           <div class="form-row">
-            <div class="form-group"><label>Guru</label>
+            <div class="form-group"><label>Tutor</label>
               <select name="teacherId" required id="salTeacher">
-                <option value="">-- Pilih Guru --</option>
+                <option value="">-- Pilih Tutor --</option>
                 ${gurus.map(g => `<option value="${g.id}" data-rate="${g.salaryRate || 0}" ${editing?.teacherId === g.id ? 'selected' : ''}>${UI.esc(g.name)} (${UI.fmtRp(g.salaryRate || 0)}/bln)</option>`).join('')}
               </select>
             </div>
@@ -3929,7 +4469,7 @@
             <button type="submit" class="btn btn-primary">Simpan</button>
           </div>
         </form>`;
-      UI.modal.open(editing ? 'Edit Gaji Guru' : 'Catat Gaji Guru', body);
+      UI.modal.open(editing ? 'Edit Gaji Tutor' : 'Catat Gaji Tutor', body);
       document.getElementById('cancelBtn').addEventListener('click', () => UI.modal.close());
       // Auto-fill amount from teacher's salaryRate
       const teacherSel = document.getElementById('salTeacher');
@@ -3960,5 +4500,5 @@
     renderAll();
   }
 
-  global.AdminPanel = { render };
+  global.AdminPanel = { render, openUserForm, openCourseForm: openAdminCourseForm };
 })(window);

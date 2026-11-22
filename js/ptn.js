@@ -248,22 +248,9 @@
       .slice(0, limit || 5);
   }
   /** Rata-rata skor IRT (200–800) per subtest dari 3 tryout LMS terakhir. */
+  /** Rata-rata skor tryout LMS per subtest (lihat DB.tryoutSubtestScores). */
   function tryoutScores(studentId) {
-    if (!global.DB) return { scores: {}, attempts: 0 };
-    const nameToCode = {};
-    (DB.SUBTESTS || []).forEach(s => { nameToCode[s.name] = s.code; });
-    const attempts = DB.getCbtAttempts().filter(a => a.studentId === studentId && a.submittedAt && a.scoring && Array.isArray(a.scoring.sections))
-      .sort((a, b) => b.submittedAt - a.submittedAt);
-    const bucket = {};
-    attempts.forEach(a => a.scoring.sections.forEach(s => {
-      const code = nameToCode[s.subtest];
-      if (!code || s.scaled200_800 == null) return;
-      bucket[code] = bucket[code] || [];
-      if (bucket[code].length < 3) bucket[code].push(Number(s.scaled200_800));
-    }));
-    const scores = {};
-    Object.keys(bucket).forEach(code => { scores[code] = Math.round(bucket[code].reduce((x, y) => x + y, 0) / bucket[code].length); });
-    return { scores, attempts: attempts.length };
+    return global.DB ? DB.tryoutSubtestScores(studentId) : { scores: {}, attempts: 0 };
   }
 
   /* ============================ rencana pengguna ============================ */

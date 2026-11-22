@@ -25,6 +25,7 @@ Tidak ada password, token database, atau service key di repositori. Kunci Supaba
 | `TURSO_AUTH_TOKEN` | ya | token database Turso |
 | `ADMIN_PASSWORD` | tidak | menimpa password admin bawaan. Bila kosong, dipakai nilai `ADMIN_PASSWORD` di `api/_lib/store.js` (lihat **Password admin** di bawah). Tidak perlu diisi untuk pemakaian normal |
 | `ADMIN_PASSWORD_LOCK` | tidak | set `1` untuk mematikan penyelarasan password admin otomatis (mis. bila password hanya ingin dikelola dari UI) |
+| `PASSWORD_VAULT_KEY` | dianjurkan | kunci (≥16 karakter acak) brankas password yang dapat dilihat admin (`auth_vault`, AES-256-GCM). Bila kosong, kunci acak disimpan di tabel `meta`. Mengganti nilai ini membuat password lama di brankas tidak terbaca (atur ulang dari menu Lihat Password) |
 
 Setelah env diubah, lakukan **Redeploy** (env hanya berlaku untuk deployment baru).
 Cek status: `GET /api/rubela?action=health` → `configured`, `ready`, region database & fungsi.
@@ -98,14 +99,48 @@ akun berpassword contoh seperti `guru123` diberi password acak baru).
 | Pengumpulan tugas | semua | semua | milik sendiri (isi tugas siswa lain disamarkan) | milik anak |
 | Hasil CBT | semua | semua | milik sendiri + memperbarui skor cohort | memperbarui skor cohort |
 | Mesin Waktu (terenkripsi) | statistik & hapus | — | milik sendiri | — |
+| Streak, Arena, Game Battle (catatan belajar, riwayat soal, skor, battle) | semua + reset (`gami_reset`) | konten game | milik sendiri, hanya saat program berjalan | baca milik anak |
 
-\* Field `role`, `username`, `status`, `childIds`, `salaryRate` tidak dapat diubah selain oleh admin.
+\* Field `role`, `username`, `status`, `childIds`, `salaryRate`, `kelas`, `subtests` (subtest yang diikuti mentee,
+menentukan kelas subtest otomatis), `eduStatus`, dan `exit` tidak dapat diubah selain oleh admin; nilai kiriman
+pengguna lain untuk field itu diganti nilai lama. `subtests` dari admin harus daftar teks (maks. 30 × 120 karakter).
+**Target skor UTBK** (`utbkTarget`, `rules.utbkTargetProblem`) boleh diisi mentee sendiri atau admin dengan bentuk
+`{ total, subtests: { PU, PPU, PBM, PK, LBIND, LBING, PM }, at, by }`: setiap skor bilangan bulat 200–1000, kode subtest
+hanya ketujuh kode itu, tanpa bidang lain; `null` menghapus target.
 Password yang diisi di form mana pun dikirim sekali ke server, di-hash (scrypt), lalu dihapus dari
 data. Mengganti password mengeluarkan sesi lain akun tersebut. Akun berstatus *Dikeluarkan* tidak
 dapat masuk dan sesinya diakhiri. Server menolak menghapus/menurunkan admin aktif terakhir.
 
 Pembatas percobaan: 8 kali gagal per username / 15 menit, 40 per IP / 15 menit, registrasi 10 per IP /
 jam, verifikasi password 5 kali / 10 menit. Kuis login memilih soal dan memeriksa jawaban di server.
+
+**Gerbang login multi-sumber** (`handlers.loginQuestionPool`): soal diambil acak langsung dari database
+(`ORDER BY random() LIMIT`) dari sumber yang dicentang admin (`loginQuizSources`: bank verifikasi, Bank Soal,
+Soal Game, kuis Course Mandiri gratis, kuis grup yang sudah ditutup) dan tingkat kesulitan `loginQuizLevels`.
+Hanya Pilihan Ganda/Benar–Salah singkat tanpa gambar, tabel, atau teks bacaan (`js/question-core.js`, dipakai
+bersama klien & server). Pilihan diacak per tantangan (`crypto.randomInt`), kunci hanya disimpan di baris
+`challenges`; respons salah jawab tidak memuat kunci, dan tantangan tanpa kunci tersimpan tidak meloloskan masuk.
+Bank soal verifikasi (`lms_security_questions`) hanya dikirim ke admin.
+
+**Mode aman tugas**: mentee boleh menambah catatan `violations` pada pengumpulan tugasnya (maks. 200, bentuk
+`{at, type}`), tetapi tidak dapat menghapus atau mengubah catatan yang sudah tersimpan.
+
+**Program gamifikasi** (`rules.gamiProblem`): pengaturan `gamiStatus` (`live`/`paused`/`scheduled` +
+`gamiLaunchAt`). Selain `live`, tulisan mentee ke catatan belajar, riwayat soal & kosakata, skor, battle, dan
+Main Bareng ditolak (kecuali membatalkan/menolak undangan battle). Jadwal yang sudah tiba langsung berlaku tanpa
+admin membuka LMS. Aksi `gami_reset` (admin, konfirmasi password, dibatasi 5 kali / 10 menit) menandai semua baris
+cakupan terpilih sebagai terhapus dalam satu transaksi dan menulis `gamiResetAt`; data baru bertanggal sebelum
+batas itu ditolak, entri riwayat soal & kartu kosakata yang lebih lama dibuang. Catatan belajar baru
+divalidasi: jenis yang dikenal (termasuk `eyd`, Tantangan EYD V), waktu ≤ 36 jam ke belakang dan ≤ 5 menit ke depan, hari cocok dengan waktunya
+(WIB–WIT), XP 0–60.
+
+**Sekali sehari** (`rules.ONCE_A_DAY`: Tantangan harian `tantangan`, Latihan soal & Mode Adaptif `latihan`, Reading Text
+`reading`, Tantangan EYD `eyd`): server membaca catatan mentee 3 hari terakhir dalam transaksi yang sama, lalu menolak
+catatan kedua dengan jenis & hari yang sama ("Aktivitas ini sudah dikerjakan hari ini. Lanjutkan besok."), termasuk dua
+catatan dalam satu kiriman. Game Battle, Kata Baku, dan Vocab tidak dibatasi harian.
+
+**Rencana materi** (`lms_material_plans`): tutor hanya menulis rencana umum subtest yang diampunya atau rencana khusus
+kelas yang diampunya; pada baris khusus kelas, semua `teacherIds` harus tutor kelas itu.
 
 ## Keterbatasan yang perlu diketahui
 

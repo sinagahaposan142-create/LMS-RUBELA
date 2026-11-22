@@ -5,7 +5,7 @@
  *  - Soal Game  : buat/edit soal khusus game dengan editor soal LMS
  *                 (semua format otomatis), atur game tujuan, aktif/nonaktif.
  *  - Bank Soal  : salin soal dari Bank Soal ke Soal Game; kecocokan tiap
- *                 soal dengan 10 game ditampilkan otomatis.
+ *                 soal dengan semua game ditampilkan otomatis.
  *  - Buat dg AI : generate soal sesuai format yang dibutuhkan game,
  *                 wajib ditinjau sebelum disimpan.
  *  - Coba Game  : pratinjau semua game (tidak tersimpan).
@@ -44,13 +44,17 @@
   };
 
   function canManage(user, q) { return user.role === 'admin' || !q.authorId || q.authorId === user.id; }
-  const compatGames = (q) => Games.GAMES.filter(g => Games.autoValid(q) && g.accepts(q));
+  const compatGames = (q) => Games.GAMES.filter(g => !g.content && Games.autoValid(q) && g.accepts(q));
+  /** Soal Game biasa (tanpa konten teks panjang Pena Merah / READ//MISSION). */
+  const regularQuestions = () => Games.getGameQuestions().filter(q => !q.gameKind);
   const isEssay = (q) => (q.questionType || 'Pilihan Ganda') === 'Esai';
 
   /* ================================================================ */
   function render(container, user) {
     host = { container, user };
     const tabs = [['ringkasan', '📊 Ringkasan'], ['soal', '🧩 Soal Game'], ['bank', '📥 Ambil dari Bank Soal'], ['ai', '🤖 Buat dengan AI'], ['coba', '🎮 Coba Game']];
+    if (global.LiterasiStudio) tabs.splice(2, 0, ['literasi', '📝 Konten Literasi']);
+    if (global.GameRoom) tabs.push(['bareng', '🎪 Main Bareng']);
     if (user.role === 'admin') tabs.push(['atur', '⚙️ Pengaturan']);
     if (!tabs.some(t => t[0] === view.tab)) view.tab = 'ringkasan';
     const st = Games.settings();
@@ -59,19 +63,22 @@
         <span class="blob b1"></span><span class="blob b2"></span>
         <div class="wh-inner">
           <div class="wh-eyebrow">⚔️ Kelola Game Battle</div>
-          <h2>10 game edukasi berbasis Bank Soal</h2>
+          <h2>${Games.GAMES.length} game edukasi berbasis Bank Soal</h2>
           <p class="wh-sub">Siapkan soal untuk setiap game: tulis sendiri dengan format soal LMS, salin dari Bank Soal, atau buat dengan AI.
-            Siswa bermain sendiri atau battle 1 lawan 1 dengan teman yang sedang online.</p>
+            Mentee bermain sendiri, battle 1 lawan 1 dengan teman yang sedang online, atau Main Bareng sekelas (Monster Co-op & Balap Kelas) dengan kode ruang.</p>
           <div class="wh-chips"><span class="wh-chip">${st.enabled ? '🟢 Aktif' : '🔴 Nonaktif'}</span>
             <span class="wh-chip">📚 Sumber: ${esc({ both: 'Bank Soal + Soal Game', game: 'Soal Game saja', bank: 'Bank Soal saja' }[st.source])}</span>
-            <span class="wh-chip">🧩 ${Games.getGameQuestions().length} soal game</span></div>
+            <span class="wh-chip">🧩 ${regularQuestions().length} soal game</span></div>
         </div>
       </section>
+      ${global.StreakAPI ? StreakAPI.staffNoteHtml('Anda tetap dapat menyiapkan soal dan mencoba game') : ''}
       <div class="tabs" role="tablist">${tabs.map(([k, l]) => `<button type="button" class="tab-btn ${view.tab === k ? 'active' : ''}" data-gtab="${k}">${l}</button>`).join('')}</div>
       <div id="gaBody"></div>`;
-    container.querySelectorAll('[data-gtab]').forEach(b => b.addEventListener('click', () => { Games.stopSession('tab'); view.tab = b.dataset.gtab; render(container, user); }));
+    container.querySelectorAll('[data-gtab]').forEach(b => b.addEventListener('click', () => { Games.stopSession('tab'); if (global.GameRoom) GameRoom.stop(); view.tab = b.dataset.gtab; render(container, user); }));
     const body = container.querySelector('#gaBody');
-    ({ ringkasan: paintSummary, soal: paintQuestions, bank: paintBank, ai: paintAi, coba: paintTry, atur: paintSettings })[view.tab](body, user);
+    const paintBareng = (el, u) => { GameRoom.tidy(u); GameRoom.renderHost(el, u); };
+    const paintLiterasi = (el, u) => LiterasiStudio.render(el, u, rerender);
+    ({ ringkasan: paintSummary, soal: paintQuestions, literasi: paintLiterasi, bank: paintBank, ai: paintAi, coba: paintTry, atur: paintSettings, bareng: paintBareng })[view.tab](body, user);
     if (global.Effects) Effects.enhance(container);
     if (global.Responsive) Responsive.apply(container);
   }
@@ -91,13 +98,13 @@
       <div class="stats-grid">
         <div class="stat-card accent-primary"><div class="label">Ronde dimainkan</div><div class="value">${scores.length}</div><div class="sub">${playsToday} hari ini</div></div>
         <div class="stat-card accent-success"><div class="label">Battle selesai</div><div class="value">${done}</div><div class="sub">dari ${battles.length} tantangan</div></div>
-        <div class="stat-card accent-warning"><div class="label">Pemain</div><div class="value">${players}</div><div class="sub">siswa unik</div></div>
+        <div class="stat-card accent-warning"><div class="label">Pemain</div><div class="value">${players}</div><div class="sub">mentee unik</div></div>
         <div class="stat-card accent-danger"><div class="label">Game siap</div><div class="value">${list.filter(x => x.ok).length}/${list.length}</div><div class="sub">soal mencukupi</div></div>
       </div>
       ${global.GamesStarter ? (() => {
         const total = GamesStarter.count(), have = GamesStarter.installed();
         return have >= total ? '' : `<div class="card ga-starter">
-          <div class="card-header">${UI.secHead('📦', 'Paket Soal Contoh', `${total} soal siap pakai untuk semua format — langsung bisa dimainkan di 10 game`)}
+          <div class="card-header">${UI.secHead('📦', 'Paket Soal Contoh', `${total} soal siap pakai untuk semua format — langsung bisa dimainkan di semua game`)}
             <button type="button" class="btn btn-primary btn-sm" id="gaStarter">📦 Pasang ${have ? `${total - have} soal tersisa` : 'Paket Soal'}</button></div>
           <p class="muted small" style="margin:0;">Berisi Pilihan Ganda, Pilihan Lebih dari Satu, Benar/Salah, Benar/Salah Majemuk, Isian Singkat, Menjodohkan, dan Urutan
             dari 7 subtest UTBK. Soal dapat diedit atau dihapus setelah dipasang.</p></div>`;
@@ -111,12 +118,13 @@
             const off = st.disabled.includes(g.id);
             return `<tr><td><strong>${g.icon} ${esc(g.name)}</strong><div class="muted small">${esc(g.tag)}</div></td>
               <td class="small">${esc(g.formats.join(', '))}</td>
-              <td><strong>${x ? x.units : Games.unitsOf(g, Games.poolFor(g, ''))}</strong> ${g.units ? 'unit' : 'soal'}</td>
+              <td><strong>${x ? x.units : Games.unitsOf(g, Games.poolFor(g, ''))}</strong> ${esc(Games.unitWord(g))}</td>
               <td>${g.min}</td>
               <td>${scores.filter(s => s.game === g.id).length}</td>
               <td>${off ? '<span class="badge badge-gray">Dimatikan</span>' : (x && x.ok ? '<span class="badge badge-success">Siap</span>' : '<span class="badge badge-warning">Soal kurang</span>')}</td></tr>`;
           }).join('')}</tbody></table></div>
-        <p class="muted small">"Unit" = pernyataan (Benar–Salah Turbo), pasangan (Jodohkan & Memori). Tambah soal lewat tab <b>Soal Game</b>, <b>Ambil dari Bank Soal</b>, atau <b>Buat dengan AI</b>.</p>
+        <p class="muted small">"Unit" = pernyataan (Benar–Salah Turbo), pasangan (Jodohkan & Memori). Tambah soal lewat tab <b>Soal Game</b>, <b>Ambil dari Bank Soal</b>, atau <b>Buat dengan AI</b>.
+          Pena Merah dan READ//MISSION memakai teks panjang dari tab <b>Konten Literasi</b>.</p>
       </div>`;
     const sb = body.querySelector('#gaStarter');
     if (sb) sb.addEventListener('click', () => {
@@ -138,30 +146,102 @@
       (Array.isArray(q.games) && q.games.length ? '' : ' <span class="muted small">semua yang cocok</span>');
   }
 
+  /** Tujuan simpan alat massal Bank Soal (BankTools/DocImport) agar hasilnya masuk ke Soal Game. */
+  function gameTarget(user) {
+    return {
+      label: 'Soal Game',
+      save: (list, source) => {
+        let n = 0;
+        list.forEach((q, k) => {
+          if (isEssay(q) || !Games.autoValid(q)) return;
+          Games.upsertQuestion(Object.assign({}, q, { id: 'gq_' + Date.now().toString(36) + k + Math.random().toString(36).slice(2, 6), authorId: user.id,
+            source: source === 'ai' ? 'ai' : 'massal', active: true, games: [], createdAt: Date.now() + k, updatedAt: Date.now() }));
+          n++;
+        });
+        if (n < list.length) UI.toast(`${list.length - n} soal dilewati: Esai atau format belum lengkap tidak dapat dinilai otomatis di game.`, 'info');
+        return n;
+      }
+    };
+  }
+  const qSel = new Set();
+  let qVisible = [];
   function paintQuestions(body, user) {
-    const list = Games.getGameQuestions().slice().sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    const list = regularQuestions().sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    const ids = new Set(list.map(q => q.id));
+    [...qSel].forEach(id => { if (!ids.has(id)) qSel.delete(id); });
     body.innerHTML = `<div class="card">
         <div class="card-header">${UI.secHead('🧩', 'Soal Game', `${list.length} soal • format sama dengan Bank Soal (kecuali Esai)`)}
-          <button type="button" class="btn btn-primary btn-sm" id="gaAdd">+ Tambah Soal</button></div>
+          <details class="qh-menu"><summary class="btn btn-primary btn-sm">+ Tambah soal</summary><div class="qh-menu-pop">
+            <button type="button" data-ga-add="manual">✍️ Tulis manual</button>
+            <button type="button" data-ga-add="hub">🧠 Ambil dari Pusat Soal <small class="muted">(Bank Soal, tugas, course, grup…)</small></button>
+            <button type="button" data-ga-add="bulk">⚡ Buat massal</button>
+            <button type="button" data-ga-add="excel">📊 Impor Excel/CSV</button>
+            <button type="button" data-ga-add="doc">📄 Impor PDF/Word (AI)</button></div></details></div>
+        <div class="qh-bulk" id="gaBulk" hidden></div>
         <div id="gaList"></div></div>`;
-    body.querySelector('#gaAdd').addEventListener('click', () => openEditor(user, null));
+    body.querySelectorAll('[data-ga-add]').forEach(b => b.addEventListener('click', () => {
+      b.closest('details').open = false;
+      const k = b.dataset.gaAdd;
+      if (k === 'manual') openEditor(user, null);
+      else if (k === 'hub') QHub.pick({
+        user, key: 'game', title: 'Tambah Soal Game dari Pusat Soal', subtitle: 'soal yang dapat dinilai otomatis dan belum ada di Soal Game', actionLabel: 'Salin ke Soal Game',
+        accept: (it) => it.src !== 'game' && it.type !== 'Esai' && !it.flags.includes('key') && !it.q.passageId,
+        onPick: (items) => { const r = QHub.copyTo('game', items, user); UI.toast(`${r.added} soal ditambahkan ke Soal Game${r.skipped ? ` • ${r.skipped} dilewati (sudah ada)` : ''}.`, 'success'); rerender(); }
+      });
+      else if (k === 'bulk') BankTools.openBulk(user, rerender, { saveTo: gameTarget(user) });
+      else if (k === 'excel') BankTools.openImport(user, rerender, { saveTo: gameTarget(user) });
+      else if (global.DocImport) DocImport.open(user, rerender, { saveTo: gameTarget(user) });
+    }));
+    const bulk = body.querySelector('#gaBulk');
+    const find = (id) => Games.getGameQuestions().find(x => x.id === id);
+    const paintBulk = () => {
+      const n = qSel.size;
+      bulk.hidden = false;
+      bulk.innerHTML = `<strong>${n ? `${n} soal dipilih` : 'Pilih soal untuk tindakan massal'}</strong>
+        <button type="button" class="btn btn-ghost btn-sm" data-gb-b="all">Pilih semua hasil filter (${qVisible.length})</button>
+        ${n ? `<button type="button" class="btn btn-ghost btn-sm" data-gb-b="none">Batal pilih</button><span class="qh-bulk-sp"></span>
+          <button type="button" class="btn btn-secondary btn-sm" data-gb-b="on">Aktifkan</button><button type="button" class="btn btn-secondary btn-sm" data-gb-b="off">Matikan</button>
+          <button type="button" class="btn btn-danger btn-sm" data-gb-b="del">Hapus ${n} soal</button>` : ''}`;
+    };
+    bulk.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-gb-b]');
+      if (!b) return;
+      const k = b.dataset.gbB;
+      if (k === 'all') { qVisible.forEach(q => qSel.add(q.id)); rerender(); return; }
+      if (k === 'none') { qSel.clear(); rerender(); return; }
+      const mine = [...qSel].map(find).filter(q => q && canManage(user, q));
+      const others = qSel.size - mine.length;
+      if (!mine.length) { UI.toast('Soal terpilih milik tutor lain dan tidak dapat diubah.', 'info'); return; }
+      if (k === 'del') {
+        if (!UI.confirmDialog(`Hapus ${mine.length} soal game?${others ? ` ${others} soal milik tutor lain dilewati.` : ''} Battle yang sedang berjalan tidak terpengaruh.`)) return;
+        mine.forEach(q => Games.removeQuestion(q.id));
+        DB.logActivity('game.question.bulkDelete', `Menghapus ${mine.length} soal game`, null);
+        UI.toast(`${mine.length} soal dihapus.`, 'success');
+      } else {
+        mine.forEach(q => Games.upsertQuestion(Object.assign({}, q, { active: k === 'on', updatedAt: Date.now() })));
+        UI.toast(`${mine.length} soal ${k === 'on' ? 'diaktifkan' : 'dimatikan'}.`, 'success');
+      }
+      qSel.clear(); rerender();
+    });
     DataSearch.mount({
       container: body.querySelector('#gaList'), items: list, stateKey: 'game-questions',
       placeholder: 'Cari teks soal…',
       fields: q => [plain(q.text, 600), q.subject, q.questionType],
       filters: [
         { key: 'game', label: 'Semua game', get: q => compatGames(q).filter(g => !(q.games || []).length || q.games.includes(g.id)).map(g => g.id),
-          options: Games.GAMES.map(g => ({ value: g.id, label: `${g.icon} ${g.name}` })) },
+          options: Games.GAMES.filter(g => !g.content).map(g => ({ value: g.id, label: `${g.icon} ${g.name}` })) },
         { key: 'fmt', label: 'Semua format', get: q => q.questionType || 'Pilihan Ganda', options: DB.QUESTION_TYPES.filter(t => t !== 'Esai').map(t => ({ value: t, label: t })) },
         { key: 'sub', label: 'Semua subtest', get: q => q.subject || '', options: DB.SUBTESTS.map(s => ({ value: s.name, label: s.short })) },
-        { key: 'src', label: 'Semua sumber', get: q => q.source || 'manual', options: [{ value: 'manual', label: 'Manual' }, { value: 'bank', label: 'Bank Soal' }, { value: 'ai', label: 'AI' }, { value: 'contoh', label: 'Paket contoh' }] }
+        { key: 'src', label: 'Semua sumber', get: q => q.source || 'manual', options: [{ value: 'manual', label: 'Manual' }, { value: 'bank', label: 'Bank Soal' }, { value: 'pusat-soal', label: 'Pusat Soal' }, { value: 'massal', label: 'Massal/Impor' }, { value: 'ai', label: 'AI' }, { value: 'contoh', label: 'Paket contoh' }] },
+        { key: 'st', label: 'Semua status', get: q => (q.active === false ? 'off' : 'on'), options: [{ value: 'on', label: 'Aktif' }, { value: 'off', label: 'Nonaktif' }] }
       ],
       sorts: [{ key: 'new', label: 'Terbaru', cmp: (a, b) => (b.createdAt || 0) - (a.createdAt || 0) }, { key: 'old', label: 'Terlama', cmp: (a, b) => (a.createdAt || 0) - (b.createdAt || 0) }],
-      pageSize: 15, empty: 'Belum ada soal game. Tambah soal, salin dari Bank Soal, atau buat dengan AI.',
+      pageSize: 20, empty: 'Belum ada soal game. Tambah soal, ambil dari Pusat Soal, atau buat dengan AI.',
       render: (rows, ctx) => `<div class="ga-qlist">${rows.map(q => {
         const st = DB.subtestByName(q.subject);
         const mine = canManage(user, q);
-        return `<article class="ga-q ${q.active === false ? 'is-off' : ''}">
+        return `<article class="ga-q ${q.active === false ? 'is-off' : ''} ${qSel.has(q.id) ? 'is-sel' : ''}">
+          <label class="qh-chk"><input type="checkbox" data-ga-sel="${esc(q.id)}" ${qSel.has(q.id) ? 'checked' : ''} aria-label="Pilih soal" /></label>
           <div class="ga-q-main"><div class="ga-q-text">${ctx.highlight(plain(q.text, 220))}</div>
             <div class="qc-tags"><span class="qc-chip type">${esc(q.questionType || 'Pilihan Ganda')}</span>
               <span class="qc-chip sub">${st ? st.icon + ' ' + esc(st.short) : esc(q.subject || '-')}</span>
@@ -170,14 +250,20 @@
             <div class="ga-q-games">${gamesChips(q)}</div>
             <div class="muted small">Kunci: ${esc(Games.keyText(q))}</div></div>
           <div class="ga-q-act">${mine ? `
-            <button type="button" class="btn btn-sm btn-secondary" data-edit="${q.id}">Edit</button>
-            <button type="button" class="btn btn-sm btn-secondary" data-games="${q.id}">🎮 Game</button>
-            <button type="button" class="btn btn-sm btn-secondary" data-toggle="${q.id}">${q.active === false ? 'Aktifkan' : 'Matikan'}</button>
-            <button type="button" class="btn btn-sm btn-danger" data-del="${q.id}">Hapus</button>` : `<span class="muted small">oleh ${esc((DB.getUser(q.authorId) || {}).name || 'tutor lain')}</span>`}</div>
+            <button type="button" class="btn btn-sm btn-secondary" data-edit="${esc(q.id)}">Edit</button>
+            <button type="button" class="btn btn-sm btn-secondary" data-games="${esc(q.id)}">🎮 Game</button>
+            <button type="button" class="btn btn-sm btn-secondary" data-toggle="${esc(q.id)}">${q.active === false ? 'Aktifkan' : 'Matikan'}</button>
+            <button type="button" class="btn btn-sm btn-danger" data-del="${esc(q.id)}">Hapus</button>` : `<span class="muted small">oleh ${esc((DB.getUser(q.authorId) || {}).name || 'tutor lain')}</span>`}</div>
         </article>`;
       }).join('')}</div>`,
-      onPaint: (res) => {
-        const find = (id) => Games.getGameQuestions().find(x => x.id === id);
+      onPaint: (res, ctx) => {
+        qVisible = (ctx && ctx.list) || [];
+        paintBulk();
+        res.querySelectorAll('[data-ga-sel]').forEach(cb => cb.addEventListener('change', () => {
+          if (cb.checked) qSel.add(cb.dataset.gaSel); else qSel.delete(cb.dataset.gaSel);
+          cb.closest('.ga-q').classList.toggle('is-sel', cb.checked);
+          paintBulk();
+        }));
         res.querySelectorAll('[data-edit]').forEach(b => b.addEventListener('click', () => openEditor(user, find(b.dataset.edit))));
         res.querySelectorAll('[data-games]').forEach(b => b.addEventListener('click', () => openGamesPicker(find(b.dataset.games), (games) => {
           Games.upsertQuestion(Object.assign({}, find(b.dataset.games), { games, updatedAt: Date.now() }));
@@ -190,7 +276,7 @@
         }));
         res.querySelectorAll('[data-del]').forEach(b => b.addEventListener('click', () => {
           if (!UI.confirmDialog('Hapus soal game ini? Battle yang sedang berjalan tidak terpengaruh.')) return;
-          Games.removeQuestion(b.dataset.del); UI.toast('Soal dihapus.', 'info'); rerender();
+          Games.removeQuestion(b.dataset.del); qSel.delete(b.dataset.del); UI.toast('Soal dihapus.', 'info'); rerender();
         }));
       }
     });
@@ -253,49 +339,30 @@
   function paintBank(body, user) {
     const copied = new Set(Games.getGameQuestions().map(q => q.bankId).filter(Boolean));
     const list = DB.getQuestions().filter(q => !isEssay(q));
-    const picked = new Set();
+    const ready = list.filter(q => !copied.has(q.id) && compatGames(q).length);
     const st = Games.settings();
+    const row = (s) => {
+      const inSub = list.filter(q => q.subject === s.name);
+      return `<tr><td>${s.icon} ${esc(s.short)}</td><td>${inSub.length}</td><td>${inSub.filter(q => !copied.has(q.id) && compatGames(q).length).length}</td><td>${inSub.filter(q => copied.has(q.id)).length}</td></tr>`;
+    };
     body.innerHTML = `
       <div class="alert alert-info small">Bank Soal ${st.source === 'game' ? '<b>tidak</b> dipakai langsung oleh game (sumber: Soal Game saja)' : '<b>sudah dipakai langsung</b> oleh game (sesuai pengaturan sumber soal)'}.
         Menyalin ke Soal Game berguna untuk memilih game tujuan tertentu, menyesuaikan soal tanpa mengubah Bank Soal, atau bila sumber diatur "Soal Game saja".</div>
-      <div class="card"><div class="card-header">${UI.secHead('📥', 'Bank Soal', `${list.length} soal objektif • ikon = game yang cocok`)}
-        <button type="button" class="btn btn-primary btn-sm" id="gaCopy" disabled>Salin ke Soal Game (0)</button></div>
-        <div id="gaBankList"></div></div>`;
-    const btn = body.querySelector('#gaCopy');
-    const refresh = () => { btn.disabled = !picked.size; btn.textContent = `Salin ke Soal Game (${picked.size})`; };
-    DataSearch.mount({
-      container: body.querySelector('#gaBankList'), items: list, stateKey: 'game-bank',
-      placeholder: 'Cari teks soal…', fields: q => [plain(q.text, 600), q.subject, q.questionType],
-      filters: [
-        { key: 'sub', label: 'Semua subtest', get: q => q.subject || '', options: DB.SUBTESTS.map(s => ({ value: s.name, label: s.short })) },
-        { key: 'fmt', label: 'Semua format', get: q => q.questionType || 'Pilihan Ganda', options: DB.QUESTION_TYPES.filter(t => t !== 'Esai').map(t => ({ value: t, label: t })) },
-        { key: 'game', label: 'Cocok untuk game', get: q => compatGames(q).map(g => g.id), options: Games.GAMES.map(g => ({ value: g.id, label: `${g.icon} ${g.name}` })) },
-        { key: 'cp', label: 'Semua status', get: q => (copied.has(q.id) ? 'yes' : 'no'), options: [{ value: 'no', label: 'Belum disalin' }, { value: 'yes', label: 'Sudah disalin' }] }
-      ],
-      pageSize: 20, empty: 'Bank Soal belum berisi soal objektif.',
-      render: (rows, ctx) => `<div class="ga-qlist">${rows.map(q => {
-        const compat = compatGames(q);
-        return `<label class="ga-q is-pick ${copied.has(q.id) ? 'is-copied' : ''}">
-          <input type="checkbox" data-pick="${q.id}" ${picked.has(q.id) ? 'checked' : ''} ${copied.has(q.id) || !compat.length ? 'disabled' : ''} />
-          <div class="ga-q-main"><div class="ga-q-text">${ctx.highlight(plain(q.text, 200))}</div>
-            <div class="qc-tags"><span class="qc-chip type">${esc(q.questionType || 'Pilihan Ganda')}</span><span class="qc-chip sub">${esc((DB.subtestByName(q.subject) || {}).short || q.subject || '-')}</span>
-              ${copied.has(q.id) ? '<span class="badge badge-success">sudah disalin</span>' : ''}</div>
-            <div class="ga-q-games">${compat.length ? compat.map(g => `<span class="gb-gchip" title="${esc(g.name)}">${g.icon}</span>`).join('') : '<span class="badge badge-danger">tidak cocok untuk game</span>'}</div></div>
-        </label>`;
-      }).join('')}</div>`,
-      onPaint: (res) => res.querySelectorAll('[data-pick]').forEach(c => c.addEventListener('change', () => {
-        if (c.checked) picked.add(c.dataset.pick); else picked.delete(c.dataset.pick);
-        refresh();
-      }))
-    });
-    btn.addEventListener('click', () => {
+      <div class="card"><div class="card-header">${UI.secHead('📥', 'Ambil dari Bank Soal', `${list.length} soal objektif • ${ready.length} siap disalin • ${copied.size} sudah disalin`)}
+        <button type="button" class="btn btn-primary btn-sm" id="gaPickBank" ${ready.length ? '' : 'disabled'}>Pilih soal dari Bank Soal</button></div>
+        <p class="muted small">Di halaman pemilih, centang per soal, semua soal satu materi, semua soal satu kategori subtest, atau semua soal sekaligus. Soal esai, soal yang tidak cocok untuk game, dan soal yang sudah disalin dilewati otomatis.</p>
+        <div class="table-wrap"><table class="table">
+          <thead><tr><th>Subtest</th><th>Soal objektif</th><th>Siap disalin</th><th>Sudah disalin</th></tr></thead>
+          <tbody>${DB.SUBTESTS.map(row).join('')}</tbody>
+        </table></div></div>`;
+    const copy = (ids) => {
       let n = 0;
-      picked.forEach(id => {
+      ids.forEach(id => {
         const q = DB.getQuestion(id);
         if (!q || copied.has(id)) return;
-        const copy = JSON.parse(JSON.stringify(q));
-        delete copy.id; delete copy.points; delete copy._ref;
-        Games.upsertQuestion(Object.assign(copy, {
+        const dup = JSON.parse(JSON.stringify(q));
+        delete dup.id; delete dup.points; delete dup._ref;
+        Games.upsertQuestion(Object.assign(dup, {
           id: 'gq_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7) + n,
           bankId: id, source: 'bank', authorId: user.id, active: true, games: [], createdAt: Date.now() + n
         }));
@@ -303,7 +370,15 @@
       });
       UI.toast(`${n} soal disalin ke Soal Game.`, 'success');
       view.tab = 'soal'; rerender();
-    });
+    };
+    body.querySelector('#gaPickBank').addEventListener('click', () => QPicker.open({
+      title: 'Ambil Soal dari Bank Soal', subtitle: 'Soal yang dipilih disalin ke Soal Game • ikon = game yang cocok',
+      questions: () => DB.getQuestions().filter(q => !isEssay(q)),
+      disabled: (q) => (copied.has(q.id) ? 'Sudah disalin' : (!compatGames(q).length ? 'Tidak cocok untuk game' : '')),
+      badge: (q) => compatGames(q).map(g => `<span class="gb-gchip" title="${esc(g.name)}">${g.icon}</span>`).join(''),
+      confirmLabel: (n) => `Salin ${n} soal ke Soal Game`,
+      onConfirm: (ids) => { copy(ids); }
+    }));
   }
 
   /* ---------------- Buat dengan AI ---------------- */
@@ -447,7 +522,7 @@
   /* ---------------- Coba Game ---------------- */
   function paintTry(body, user) {
     const list = Games.playableGames('');
-    body.innerHTML = `<div class="alert alert-info small">Pratinjau memainkan game persis seperti siswa, tetapi skor tidak disimpan.</div>
+    body.innerHTML = `<div class="alert alert-info small">Pratinjau memainkan game persis seperti mentee, tetapi skor tidak disimpan.</div>
       <div class="gb-grid">${list.map(x => Games.gameCardHtml(x, user, { preview: true })).join('')}</div>`;
     body.querySelectorAll('[data-preview]').forEach(b => b.addEventListener('click', () => {
       Games.runSession(body, user, { gameId: b.dataset.preview, mode: 'preview', onExit: () => paintTry(body, user) });
@@ -458,8 +533,8 @@
   function paintSettings(body) {
     const st = Games.settings();
     body.innerHTML = `<div class="card">
-        <div class="card-header">${UI.secHead('⚙️', 'Pengaturan Game Battle', 'berlaku untuk semua siswa')}</div>
-        <label class="check-row"><input type="checkbox" data-set="gamesEnabled" ${st.enabled ? 'checked' : ''} /> Aktifkan Game Battle untuk siswa</label>
+        <div class="card-header">${UI.secHead('⚙️', 'Pengaturan Game Battle', 'berlaku untuk semua mentee')}</div>
+        <label class="check-row"><input type="checkbox" data-set="gamesEnabled" ${st.enabled ? 'checked' : ''} /> Aktifkan Game Battle untuk mentee</label>
         <label class="check-row"><input type="checkbox" data-set="gameBattleEnabled" ${st.battle ? 'checked' : ''} /> Izinkan battle 1 lawan 1 antarsiswa</label>
         <label class="check-row"><input type="checkbox" data-set="gameBotEnabled" ${st.bot ? 'checked' : ''} /> Izinkan bermain melawan bot</label>
         <h4 class="gb-sub-h">📚 Sumber soal game</h4>
@@ -468,7 +543,7 @@
             <div><div class="tgt-name">${esc(n)}</div><div class="tgt-meta">${esc(d)}</div></div></label>`).join('')}</div>
         <h4 class="gb-sub-h">🎮 Game yang tersedia</h4>
         <div class="ga-gpick">${Games.GAMES.map(g => `<label class="check-row"><input type="checkbox" data-gon="${g.id}" ${st.disabled.includes(g.id) ? '' : 'checked'} /> ${g.icon} ${esc(g.name)} <span class="muted small">— ${esc(g.tag)}</span></label>`).join('')}</div>
-        <p class="muted small">XP streak dari game mengikuti aturan "Games Area" (maks. 3 ronde per hari, minimal 6 jawaban benar). Siswa dapat memilih untuk tidak menerima tantangan battle dari halaman Game Battle.</p>
+        <p class="muted small">XP streak dari game mengikuti aturan "Games Area" (maks. 3 ronde per hari, minimal 6 jawaban benar). Mentee dapat memilih untuk tidak menerima tantangan battle dari halaman Game Battle.</p>
       </div>`;
     body.querySelectorAll('[data-set]').forEach(c => c.addEventListener('change', () => { DB.setSetting(c.dataset.set, c.checked); UI.toast('Pengaturan disimpan.', 'success'); rerender(); }));
     body.querySelectorAll('[name="gaSrc"]').forEach(r => r.addEventListener('change', () => { DB.setSetting('gameSource', r.value); UI.toast('Sumber soal diperbarui.', 'success'); rerender(); }));
@@ -480,7 +555,7 @@
     }));
   }
 
-  function stop() { if (global.Games) Games.stopSession('nav'); host = null; }
+  function stop() { if (global.Games) Games.stopSession('nav'); if (global.GameRoom) GameRoom.stop(); host = null; }
 
   global.GamesAdmin = { render, stop, rowToGameQuestion, AI_FORMATS };
 })(window);

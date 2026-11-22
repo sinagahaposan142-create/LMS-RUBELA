@@ -43,6 +43,8 @@ const SCHEMA = [
      endpoint TEXT PRIMARY KEY, user_id TEXT NOT NULL, p256dh TEXT NOT NULL, auth TEXT NOT NULL,
      ua TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_ok INTEGER, fails INTEGER NOT NULL DEFAULT 0)`,
   'CREATE INDEX IF NOT EXISTS push_subs_user ON push_subs (user_id)',
+  // Salinan password terenkripsi (AES-256-GCM) agar admin dapat melihat password akun non-admin.
+  'CREATE TABLE IF NOT EXISTS auth_vault (user_id TEXT PRIMARY KEY, enc TEXT NOT NULL, updated_at INTEGER NOT NULL)',
   "INSERT INTO meta (name, value) VALUES ('ver', '0') ON CONFLICT(name) DO NOTHING",
   "INSERT INTO meta (name, value) VALUES ('schema', '1') ON CONFLICT(name) DO NOTHING"
 ];
@@ -172,6 +174,22 @@ async function ensureAdminPassword(db) {
   ]);
 }
 
+/* ============================ BRANKAS PASSWORD ============================
+ * Kunci enkripsi brankas: env PASSWORD_VAULT_KEY (disarankan) atau kunci acak di meta
+ * `vault_key` yang dibuat sekali. Dikembalikan { key: Buffer(32), source: 'env'|'db' }. */
+let vaultCache = null;
+async function vaultKey(db) {
+  const env = String(process.env.PASSWORD_VAULT_KEY || '').trim();
+  if (env.length >= 16) return { key: security.vaultKeyFrom('env:' + env), source: 'env' };
+  if (vaultCache && vaultCache.db === db) return vaultCache.v;
+  const fresh = security.newToken();
+  await db.run([{ sql: "INSERT INTO meta (name, value) VALUES ('vault_key', ?) ON CONFLICT(name) DO NOTHING", args: [fresh] }]);
+  const rows = await db.query("SELECT value FROM meta WHERE name = 'vault_key'");
+  const v = { key: security.vaultKeyFrom('db:' + String(rows[0] && rows[0].value)), source: 'db' };
+  vaultCache = { db, v };
+  return v;
+}
+
 /** Dipanggil saat admin mengganti passwordnya sendiri lewat UI (menonaktifkan penyelarasan). */
 async function markAdminPasswordChanged(db) {
   const codeTag = security.sha256('code:' + ADMIN_PASSWORD).slice(0, 24);
@@ -207,5 +225,5 @@ const DUMMY_HASH = 'scrypt$16384$8$1$AAAAAAAAAAAAAAAAAAAAAA==$AAAAAAAAAAAAAAAAAA
 
 module.exports = {
   getDb, dbInfo, ensureReady, parse, rowsForKey, readSettings, findUserByUsername, getRecord,
-  BOOTSTRAP_ADMIN, DUMMY_HASH, ADMIN_PASSWORD, markAdminPasswordChanged, catalog
+  BOOTSTRAP_ADMIN, DUMMY_HASH, ADMIN_PASSWORD, markAdminPasswordChanged, catalog, vaultKey
 };
