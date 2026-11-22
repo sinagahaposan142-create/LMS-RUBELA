@@ -415,12 +415,15 @@
     </div>`;
   }
 
+  /** Jenis aktivitas → tab Arena Belajar (tombol "Mulai" langsung ke tab yang tepat). */
+  const ARENA_TAB = { latihan: 'practice', miniquiz: 'quiz', reading: 'reading', tantangan: 'challenge', games: 'games', katabaku: 'katabaku', vocab: 'vocab' };
   function goalHtml(s, opts) {
     const o = opts || {};
     const done = new Set(s.todayTypes);
     const pct = Math.min(100, Math.round(done.size / s.goal * 100));
-    const order = ['latihan', 'miniquiz', 'materi', 'reading', 'tryout', 'tugas', 'kelas', 'tantangan', 'games', 'target', 'login'];
-    const go = { latihan: 'arena', miniquiz: 'arena', reading: 'arena', tantangan: 'arena', games: 'arena', materi: 'my-courses', tryout: 'cbt', tugas: 'assignments', kelas: 'jadwal-siswa' };
+    const vocabOn = DB.getSettings().vocabEnabled !== false;
+    const order = ['latihan', 'miniquiz', 'materi', 'reading'].concat(vocabOn ? ['katabaku', 'vocab'] : [], ['tryout', 'tugas', 'kelas', 'tantangan', 'games', 'target', 'login']);
+    const go = { latihan: 'arena', miniquiz: 'arena', reading: 'arena', tantangan: 'arena', games: 'arena', katabaku: 'arena', vocab: 'arena', materi: 'my-courses', tryout: 'cbt', tugas: 'assignments', kelas: 'jadwal-siswa' };
     return `<div class="card sk-goal">
       <div class="card-header">${UI.secHead('🎯', 'Daily Learning Goal', `${done.size}/${s.goal} jenis aktivitas berbeda hari ini • hari berganti pukul 00.00 ${s.tz}`)}
         ${s.goalMet ? '<span class="badge badge-success">Target tercapai 🎉</span>' : ''}</div>
@@ -433,7 +436,7 @@
           <div class="sk-act-body"><strong>${esc(d.label)}</strong><span>${esc(d.criteria)}</span>
             <em>${d.learning ? `+${d.xp} XP${d.cap > 1 ? ` • maks ${d.cap}×/hari` : ''}` : 'tidak menyalakan streak'}</em></div>
           ${isDone ? '<span class="sk-check" aria-label="selesai">✓</span>'
-            : (!o.readOnly && go[k] && global.Dashboard && Dashboard.hasSection(go[k]) ? `<button type="button" class="btn btn-sm btn-secondary" data-sk-go="${go[k]}">Mulai</button>` : '')}
+            : (!o.readOnly && go[k] && global.Dashboard && Dashboard.hasSection(go[k]) ? `<button type="button" class="btn btn-sm btn-secondary" data-sk-go="${go[k]}" ${ARENA_TAB[k] ? `data-sk-tab="${ARENA_TAB[k]}"` : ''}>Mulai</button>` : '')}
         </div>`;
       }).join('')}</div>
     </div>`;
@@ -644,7 +647,10 @@
     });
 
     bindLake(container, s, student, () => renderPage(container, student, o));
-    container.querySelectorAll('[data-sk-go]').forEach(b => b.addEventListener('click', () => Dashboard.navigate(b.dataset.skGo)));
+    container.querySelectorAll('[data-sk-go]').forEach(b => b.addEventListener('click', () => {
+      if (b.dataset.skTab && global.Arena) Arena.setTab(b.dataset.skTab);
+      Dashboard.navigate(b.dataset.skGo);
+    }));
     const pf = container.querySelector('#skPrefForm');
     if (pf) pf.addEventListener('submit', (e) => {
       e.preventDefault();
@@ -791,13 +797,21 @@
   }
 
   /* ------------------------- tutor ------------------------- */
+  let tutorTab = 'roster';
   function renderTutor(container, user) {
+    container.innerHTML = `
+      <div class="tabs">${[['roster', '👥 Streak Mentee'], ['vocab', '🔤 Soal Kosakata']]
+        .map(([k, l]) => `<button type="button" class="tab-btn ${tutorTab === k ? 'active' : ''}" data-sk-tab="${k}">${l}</button>`).join('')}</div>
+      <div id="skTutorBox"></div>`;
+    container.querySelectorAll('[data-sk-tab]').forEach(b => b.addEventListener('click', () => { tutorTab = b.dataset.skTab; renderTutor(container, user); }));
+    const box = container.querySelector('#skTutorBox');
+    if (tutorTab === 'vocab') { VocabAdmin.render(box, user); return; }
     const ids = new Set();
     DB.getCoursesByTeacher(user.id).forEach(c => DB.getEnrollmentsByCourse(c.id).forEach(e => ids.add(e.studentId)));
     const people = DB.getUsers().filter(u => ids.has(u.id));
-    container.innerHTML = `<div class="card"><div class="card-header">${UI.secHead('🔥', 'Streak Belajar Siswa Saya', 'mentee di kelas yang Anda ampu • hanya baca')}</div><div id="skTutor"></div></div>`;
-    if (!people.length) { container.querySelector('#skTutor').innerHTML = '<div class="empty"><div class="empty-icon">📭</div>Belum ada siswa di kelas Anda.</div>'; return; }
-    renderRoster(container.querySelector('#skTutor'), user, people, { canGrant: false });
+    box.innerHTML = `<div class="card"><div class="card-header">${UI.secHead('🔥', 'Streak Belajar Mentee Saya', 'mentee di kelas yang Anda ampu • hanya baca')}</div><div id="skTutor"></div></div>`;
+    if (!people.length) { box.querySelector('#skTutor').innerHTML = '<div class="empty"><div class="empty-icon">📭</div>Belum ada mentee di kelas Anda.</div>'; return; }
+    renderRoster(box.querySelector('#skTutor'), user, people, { canGrant: false });
   }
 
   /* ------------------------- admin ------------------------- */
@@ -805,7 +819,7 @@
   function renderAdmin(container, admin) {
     const st = settings();
     container.innerHTML = `
-      <div class="tabs">${[['roster', '👥 Ringkasan Mentee'], ['settings', '⚙️ Aturan Streak'], ['milestones', '🏅 Milestone & Visual'], ['campus', '🏛️ Kampus'], ['board', '🏆 Leaderboard']]
+      <div class="tabs">${[['roster', '👥 Ringkasan Mentee'], ['vocab', '🔤 Soal Kosakata'], ['settings', '⚙️ Aturan Streak'], ['milestones', '🏅 Milestone & Visual'], ['campus', '🏛️ Kampus'], ['board', '🏆 Leaderboard']]
         .map(([k, l]) => `<button type="button" class="tab-btn ${adminTab === k ? 'active' : ''}" data-sk-tab="${k}">${l}</button>`).join('')}</div>
       <div id="skAdminBox"></div>`;
     container.querySelectorAll('[data-sk-tab]').forEach(b => b.addEventListener('click', () => { adminTab = b.dataset.skTab; renderAdmin(container, admin); }));
@@ -813,6 +827,7 @@
     const save = (pairs, msg) => { pairs.forEach(([k, v]) => DB.setSetting(k, v)); memo.clear(); UI.toast(msg || 'Disimpan.'); renderAdmin(container, admin); };
     const int = (v, lo, hi) => { const n = Math.round(Number(v)); if (!Number.isFinite(n) || n < lo || n > hi) throw new Error(`Nilai harus ${lo}–${hi}.`); return n; };
 
+    if (adminTab === 'vocab') { VocabAdmin.render(box, admin); return; }
     if (adminTab === 'roster') {
       box.innerHTML = '<div class="card"><div class="card-header">' + UI.secHead('🔥', 'Streak Seluruh Mentee', 'pantau risiko streak putus, beri Streak Freeze dengan alasan yang tercatat') + '</div><div id="skAdmRoster"></div></div>';
       renderRoster(box.querySelector('#skAdmRoster'), admin, DB.getUsers().filter(u => u.role === 'siswa'), { canGrant: true });
@@ -957,6 +972,8 @@
   }
 
   global.StreakAPI = {
+    /** Buka tab tertentu saat halaman streak admin/tutor digambar berikutnya (mis. dari Arena admin). */
+    openTab: (k) => { adminTab = k; tutorTab = k === 'vocab' ? 'vocab' : 'roster'; },
     compute, tick, bonusPoints, milestones, universities, levelOf, programTotal,
     renderPage, renderAdmin, renderTutor, renderRoster, widgetHtml, bindWidget, lakeSvg,
     clearCache: () => memo.clear(), DEFAULT_MILESTONES, DEFAULT_UNIVERSITIES

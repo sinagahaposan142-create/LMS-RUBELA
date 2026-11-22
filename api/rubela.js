@@ -4,7 +4,7 @@
  *   GET  /api/rubela?action=health          → status server & database
  *   GET  /api/rubela?action=news[&id=…]     → berita terbit untuk halaman publik
  *   POST /api/rubela {action: ...}          → login, quiz, register, logout,
- *        verify, sync, blob_put, blob_get, blob_del, ai, ai_models, agent,
+ *        verify, pw_vault, review, sync, blob_put, blob_get, blob_del, ai, ai_models, agent,
  *        push_key, push_sub, push_test (notifikasi perangkat / Web Push)
  * Database: Turso (env TURSO_DATABASE_URL + TURSO_AUTH_TOKEN).
  * ===================================================================*/
@@ -17,7 +17,7 @@ const PUBLIC = {
   news: { fn: h.publicNews, cache: 'public, max-age=30, s-maxage=60, stale-while-revalidate=300' }
 };
 const ACTIONS = {
-  login: h.login, quiz: h.quizAnswer, register: h.register, logout: h.logout, verify: h.verify,
+  login: h.login, quiz: h.quizAnswer, register: h.register, logout: h.logout, verify: h.verify, pw_vault: h.pwVault, review: h.sessionReview,
   sync: h.sync, blob_put: h.blobPut, blob_get: h.blobGet, blob_del: h.blobDel, ai: h.aiProxy, ai_models: h.aiModels, agent: h.agentProxy,
   push_key: h.pushKey, push_sub: h.pushSubscribe, push_test: h.pushTest
 };

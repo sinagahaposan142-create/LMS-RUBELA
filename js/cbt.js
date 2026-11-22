@@ -9,6 +9,8 @@
  * Dipakai oleh Admin dan Guru. Guru hanya melihat kelas/soal miliknya.
  */
 (function (global) {
+  // Isi lingkaran avatar: avatar almamater / foto / inisial (js/avatars.js).
+  const AV = (u) => (global.Avatars ? Avatars.inner(u) : UI.esc(UI.initials(u && u.name)));
 
   /* =====================================================================
    * Utilitas
@@ -51,7 +53,26 @@
     return optCount ? optCount + ' opsi' : 'jawaban terbuka';
   }
 
-  function questionCardHtml(q, checked) {
+  /**
+   * Keterangan pemakaian soal di ujian & tryout (DB.questionUsage).
+   * Soal yang belum pernah dipakai ditandai hijau dan didahulukan di daftar pilihan.
+   */
+  function usageChipHtml(u) {
+    if (!u || !u.n) return '<span class="qc-chip qu-chip is-new" title="Belum pernah dipakai di ujian atau tryout">Belum dipakai</span>';
+    const tip = `Dipakai di ${u.n} ujian/tryout${u.titles.length ? ': ' + u.titles.join(', ') + (u.n > u.titles.length ? ', …' : '') : ''}`;
+    return `<span class="qc-chip qu-chip ${u.n >= 3 ? 'is-hot' : 'is-used'}" title="${UI.esc(tip)}"><svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg>${u.n}× dipakai${u.tryout ? ` · ${u.tryout} tryout` : ''}</span>`;
+  }
+  /** Urutan: belum pernah dipakai → paling jarang dipakai → paling lama tidak dipakai → terbaru dibuat. */
+  function byUsage(usage) {
+    return (a, b) => {
+      const x = usage.get(a.id), y = usage.get(b.id);
+      return ((x && x.n) || 0) - ((y && y.n) || 0) || ((x && x.last) || 0) - ((y && y.last) || 0) || (b.createdAt || 0) - (a.createdAt || 0);
+    };
+  }
+  const USAGE_FILTER = [['', 'Semua pemakaian'], ['new', 'Belum pernah dipakai'], ['used', 'Sudah pernah dipakai']];
+  const usageOk = (usage, f) => (q) => !f || (f === 'new' ? !(usage.get(q.id) || {}).n : !!(usage.get(q.id) || {}).n);
+
+  function questionCardHtml(q, checked, usage) {
     const st = DB.subtestByName(q.subject);
     return `
       <label class="q-card ${checked ? 'is-on' : ''}" data-qid="${q.id}"
@@ -63,9 +84,12 @@
           <span class="qc-chip type">${UI.esc(q.questionType || 'Pilihan Ganda')}</span>
           ${difficultyChip(q.difficulty)}
           ${global.Topics ? Topics.chipsHtml(q) : ''}
+          ${global.Passages ? Passages.chip(q) : ''}
           <span class="qc-chip opt">${UI.esc(answerShapeLabel(q))}</span>
           ${q.points != null && Number(q.points) !== 1 ? `<span class="qc-chip">⭐ ${UI.esc(String(q.points))} poin</span>` : ''}
+          ${usage ? usageChipHtml(usage.get(q.id)) : ''}
         </div>
+        ${q.passageId && DB.questionsOfPassage(q.passageId).length > 1 ? `<button type="button" class="btn btn-sm btn-ghost qc-psg-all" data-psg-all="${UI.esc(q.passageId)}">+ Ambil semua ${DB.questionsOfPassage(q.passageId).length} soal teks ini</button>` : ''}
       </label>`;
   }
 
@@ -99,12 +123,6 @@
     return wsEl.querySelector('#wsBody');
   }
 
-  function setWorkspaceHeader(title, subtitle) {
-    if (!wsEl) return;
-    wsEl.querySelector('#wsTitle').textContent = title;
-    wsEl.querySelector('#wsSub').textContent = subtitle || '';
-  }
-
   function closeWorkspace() {
     if (wsEl) {
       wsEl.remove();
@@ -121,15 +139,18 @@
     const allCbts = DB.getCbts();
     // Guru hanya melihat ujian pada kelas yang ia ajar
     const myCourseIds = isAdmin ? null : DB.getCoursesByTeacher(user.id).map(c => c.id);
-    const cbts = isAdmin ? allCbts : allCbts.filter(c => {
+    // Tryout punya panel sendiri (js/tryout.js) dan tidak dikelola lewat wizard per kelas.
+    const cbts = (isAdmin ? allCbts : allCbts.filter(c => {
       const ids = (c.courseIds && c.courseIds.length) ? c.courseIds : (c.courseId ? [c.courseId] : []);
       return ids.some(id => myCourseIds.includes(id));
-    });
+    })).filter(c => !DB.isTryout(c));
+    // Statistik: ujian biasa + tryout yang sudah terbit.
+    const counted = cbts.concat(isAdmin ? allCbts.filter(c => DB.isTryout(c) && c.status === 'published') : []);
 
     const now = Date.now();
-    const live = cbts.filter(c => c.startAt <= now && c.endAt >= now);
-    const upcoming = cbts.filter(c => c.startAt > now);
-    const done = cbts.filter(c => c.endAt < now);
+    const live = counted.filter(c => c.startAt <= now && c.endAt >= now);
+    const upcoming = counted.filter(c => c.startAt > now);
+    const done = counted.filter(c => c.endAt < now);
     const totalAttempts = DB.getCbtAttempts().filter(a => a.submittedAt).length;
 
     container.innerHTML = `
@@ -156,6 +177,8 @@
         </div>
       </div>
 
+      <div id="tryoutPanel"></div>
+
       ${global.Remedial ? Remedial.settingsCardHtml(user) : ''}
 
       <div class="card">
@@ -172,6 +195,11 @@
     `;
 
     const reload = () => renderCbtHome(container, user);
+    if (global.Tryout) {
+      const tp = container.querySelector('#tryoutPanel');
+      if (isAdmin) Tryout.renderAdminPanel(tp, user, reload);
+      else if (user.role === 'guru') Tryout.renderTutorPanel(tp, user, reload);
+    }
     Visibility.bind(container, user, reload);
     if (global.Remedial) Remedial.bindSettings(container, user, reload);
     const statusOf = (c) => c.endAt < now ? 'done' : (c.startAt <= now ? 'live' : 'upcoming');
@@ -237,11 +265,12 @@
               <td class="muted small">${sections.length} bagian</td>
               <td>${qCount}</td>
               <td class="small">${UI.fmtDateTime(c.startAt)}<div class="muted">s.d. ${UI.fmtDateTime(c.endAt)}</div></td>
-              <td>${submitted}/${targets}${running ? `<div class="small" style="color:var(--warning);">${running} mengerjakan</div>` : ''}</td>
+              <td>${submitted}/${targets}${running && c.endAt >= now ? `<div class="small" style="color:var(--warning);">${running} mengerjakan</div>` : ''}${global.CbtCatchup ? CbtCatchup.badgeHtml(c) : ''}</td>
               <td>${status}</td>
               <td class="actions">
                 <button class="btn btn-sm btn-primary" data-monitor="${c.id}">📡 Pantau</button>
                 <button class="btn btn-sm btn-secondary" data-results="${c.id}">📊 Hasil</button>
+                ${global.CbtCatchup && c.startAt <= now ? `<button class="btn btn-sm btn-secondary" data-catchup="${c.id}" title="Susulan, tambah waktu, dan kirim jawaban tersimpan">🕘 Susulan</button>` : ''}
                 ${DB.canManageContent(user, c, DB.getCourse(c.courseId))
                   ? `<button class="btn btn-sm btn-secondary" data-edit-cbt="${c.id}">Edit</button>
                      <button class="btn btn-sm btn-danger" data-del-cbt="${c.id}">Hapus</button>`
@@ -258,6 +287,8 @@
           openMonitor(b.dataset.monitor, user, reload)));
         box.querySelectorAll('[data-results]').forEach(b => b.addEventListener('click', () =>
           openResults(b.dataset.results, user, reload)));
+        box.querySelectorAll('[data-catchup]').forEach(b => b.addEventListener('click', () =>
+          CbtCatchup.openPanel(b.dataset.catchup, user, reload)));
         box.querySelectorAll('[data-del-cbt]').forEach(b => b.addEventListener('click', () => {
           const nRem = DB.getCbts().filter(x => x.remedialOf === b.dataset.delCbt).length;
           if (!UI.confirmDialog('Hapus ujian ini beserta seluruh hasil pengerjaannya?' + (nRem ? `\n${nRem} putaran remedial ujian ini juga ikut terhapus.` : ''))) return;
@@ -379,7 +410,8 @@
       return activeSubtests()
         .map(name => ({
           subtest: name,
-          questionIds: (draft.picked[name] || []).slice(),
+          // Soal dengan teks bacaan yang sama selalu berurutan saat ujian.
+          questionIds: DB.groupByPassage((draft.picked[name] || []).slice()),
           durationMinutes: Number(draft.durations[name] || DB.subtestByName(name)?.defaultMinutes || 20)
         }))
         .filter(s => s.questionIds.length > 0)
@@ -546,13 +578,13 @@
         <div class="card">
           <div class="card-header">${UI.secHead('🎯', 'Kelas Tujuan', 'Pilih satu atau beberapa kelas tingkat — bukan kelas mata pelajaran')}</div>
           <p class="muted small">Kelas di bawah ini adalah <strong>kelas tingkat</strong> (X, XI, XII) yang diatur pada menu Pengaturan.
-          Centang beberapa sekaligus, atau pilih "Untuk Semua Kelas" agar ujian terbuka untuk seluruh siswa aktif.</p>
+          Centang beberapa sekaligus, atau pilih "Untuk Semua Kelas" agar ujian terbuka untuk seluruh mentee aktif.</p>
           <div class="tgt-grid mt-2">
             <label class="tgt-box all-box ${allOn ? 'is-on' : ''}">
               <input type="checkbox" id="tgtAll" ${allOn ? 'checked' : ''} />
               <div>
                 <div class="tgt-name">🌐 Untuk Semua Kelas</div>
-                <div class="tgt-meta">Semua siswa aktif (${DB.getUsers().filter(u => u.role === 'siswa' && (u.status || 'Aktif') === 'Aktif').length} siswa) dapat mengikuti</div>
+                <div class="tgt-meta">Semua mentee aktif (${DB.getUsers().filter(u => u.role === 'siswa' && (u.status || 'Aktif') === 'Aktif').length} mentee) dapat mengikuti</div>
               </div>
             </label>
             ${grades.length === 0
@@ -562,7 +594,7 @@
                   <input type="checkbox" name="tgtClass" value="${UI.esc(g)}" ${draft.targetClasses.includes(g) ? 'checked' : ''} />
                   <div>
                     <div class="tgt-name">${UI.esc(g)}</div>
-                    <div class="tgt-meta">${studentsInGrade(g)} siswa</div>
+                    <div class="tgt-meta">${studentsInGrade(g)} mentee</div>
                   </div>
                 </label>`).join('')}
           </div>
@@ -577,7 +609,7 @@
                 <input type="checkbox" name="tgtCourse" value="${c.id}" ${draft.courseIds.includes(c.id) ? 'checked' : ''} />
                 <div>
                   <div class="tgt-name">${UI.esc(c.title.length > 26 ? c.title.slice(0, 26) + '…' : c.title)}</div>
-                  <div class="tgt-meta">${DB.getEnrollmentsByCourse(c.id).length} siswa terdaftar</div>
+                  <div class="tgt-meta">${DB.getEnrollmentsByCourse(c.id).length} mentee terdaftar</div>
                 </div>
               </label>`).join('')}
           </div>`}
@@ -589,7 +621,7 @@
         const fake = { targetClasses: draft.targetClasses, courseIds: draft.courseIds };
         const n = targetedStudents(fake).length;
         document.getElementById('tgtSummary').innerHTML =
-          `Perkiraan peserta: <strong>${n} siswa</strong> — ${UI.esc(DB.cbtTargetLabel(fake))}` +
+          `Perkiraan peserta: <strong>${n} mentee</strong> — ${UI.esc(DB.cbtTargetLabel(fake))}` +
           (draft.courseIds.length ? ` + ${draft.courseIds.length} kelas mata pelajaran` : '');
       };
 
@@ -770,8 +802,10 @@
     function stepSoal(panel) {
       const subs = activeSubtests();
       let activeSub = subs[0];
-      let fType = '', fDiff = '', fQuery = '';
+      let fType = '', fDiff = '', fQuery = '', fUse = '';
       const tf = { topicId: '', subtopicId: '' };     // filter materi / sub materi
+      // Pemakaian di ujian/tryout lain (ujian yang sedang disunting tidak dihitung).
+      const usage = DB.questionUsage({ exclude: editing ? editing.id : null });
 
       panel.innerHTML = `
         <div class="card">
@@ -793,13 +827,14 @@
                   ${DB.DIFFICULTIES.map(d => `<option value="${d}">${d.charAt(0).toUpperCase() + d.slice(1)}</option>`).join('')}
                 </select>
                 ${global.Topics ? '<span class="qf-topics" id="wzTpBox"></span>' : ''}
+                <select id="fUse" aria-label="Pemakaian soal">${USAGE_FILTER.map(([v, l]) => `<option value="${v}">${l}</option>`).join('')}</select>
                 <button class="btn btn-sm btn-secondary" id="selAll">Pilih Semua</button>
                 <button class="btn btn-sm btn-secondary" id="selNone">Kosongkan</button>
               </div>
               <div class="qb-random">
                 <label for="wzRandN">Ambil acak</label>
                 <input type="number" id="wzRandN" min="1" max="200" value="10" />
-                <span class="muted small">soal dari hasil filter yang belum dipilih</span>
+                <span class="muted small">soal dari hasil filter yang belum dipilih • soal yang belum pernah dipakai didahulukan</span>
                 <button type="button" class="btn btn-sm btn-secondary" id="wzRandGo">Ambil</button>
               </div>
               <div id="qArea"></div>
@@ -848,7 +883,7 @@
         if (fDiff) list = list.filter(q => (q.difficulty || 'sedang') === fDiff);
         if (global.Topics) list = list.filter(q => Topics.matches(q, tf));
         if (fQuery) list = list.filter(q => DataSearch.matches(DataSearch.norm(DataSearch.plain(q.text)), fQuery));
-        return list;
+        return list.filter(usageOk(usage, fUse)).sort(byUsage(usage));
       }
       function paintTopicFilter() {
         const box = document.getElementById('wzTpBox');
@@ -868,8 +903,18 @@
 
         qArea.innerHTML = list.length === 0
           ? emptyState(`Belum ada soal untuk ${st ? st.short : activeSub} dengan filter ini. Tambahkan lewat menu Bank Soal.`, '📭')
-          : `<div class="q-cards">${list.map(q => questionCardHtml(q, sel.has(q.id))).join('')}</div>`;
+          : `<div class="q-cards">${list.map(q => questionCardHtml(q, sel.has(q.id), usage)).join('')}</div>`;
 
+        qArea.querySelectorAll('[data-psg-all]').forEach(b => b.addEventListener('click', (e) => {
+          e.preventDefault(); e.stopPropagation();
+          const ids = DB.questionsOfPassage(b.dataset.psgAll).filter(q => q.subject === activeSub).map(q => q.id);
+          const arr = new Set(draft.picked[activeSub] || []);
+          const before = arr.size;
+          ids.forEach(id => arr.add(id));
+          draft.picked[activeSub] = [...arr];
+          UI.toast(arr.size > before ? `${arr.size - before} soal dari teks yang sama ditambahkan.` : 'Semua soal teks ini sudah dipilih.', 'success');
+          paintQuestions(); paintSubList();
+        }));
         qArea.querySelectorAll('.q-card input[type="checkbox"]').forEach(cb => cb.addEventListener('change', () => {
           const card = cb.closest('.q-card');
           const qid = card.dataset.qid;
@@ -895,9 +940,16 @@
       document.getElementById('wzRandGo').addEventListener('click', () => {
         const want = Math.max(1, Math.min(200, Math.round(Number(document.getElementById('wzRandN').value) || 0)));
         const have = new Set(draft.picked[activeSub] || []);
-        const pool = filtered().map(q => q.id).filter(id => !have.has(id));
-        if (!pool.length) { UI.toast('Semua soal pada filter ini sudah dipilih.', 'info'); return; }
-        for (let i = pool.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [pool[i], pool[j]] = [pool[j], pool[i]]; }
+        const cand = filtered().filter(q => !have.has(q.id));
+        if (!cand.length) { UI.toast('Semua soal pada filter ini sudah dipilih.', 'info'); return; }
+        // Acak di dalam kelompok jumlah pemakaian yang sama: soal yang belum pernah dipakai tetap didahulukan.
+        const groups = new Map();
+        cand.forEach(q => { const n = (usage.get(q.id) || {}).n || 0; if (!groups.has(n)) groups.set(n, []); groups.get(n).push(q.id); });
+        const pool = [...groups.keys()].sort((a, b) => a - b).flatMap(n => {
+          const g = groups.get(n);
+          for (let i = g.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [g[i], g[j]] = [g[j], g[i]]; }
+          return g;
+        });
         const take = pool.slice(0, want);
         draft.picked[activeSub] = [...have, ...take];
         UI.toast(take.length < want ? `Hanya ${take.length} soal tersedia; semuanya ditambahkan.` : `${take.length} soal acak ditambahkan.`, 'success');
@@ -905,6 +957,7 @@
       });
       document.getElementById('fType').addEventListener('change', (e) => { fType = e.target.value; paintQuestions(); });
       document.getElementById('fDiff').addEventListener('change', (e) => { fDiff = e.target.value; paintQuestions(); });
+      document.getElementById('fUse').addEventListener('change', (e) => { fUse = e.target.value; paintQuestions(); });
       document.getElementById('selAll').addEventListener('click', () => {
         // Hanya soal yang tampil (menghormati filter) pada subtest aktif
         const shown = [...qArea.querySelectorAll('.q-card')].map(c => c.dataset.qid);
@@ -1222,7 +1275,7 @@
    * ===================================================================*/
   function openBankBrowser(user, onDone, initialSub) {
     let activeSub = (initialSub && DB.SUBTEST_NAMES.includes(initialSub)) ? initialSub : DB.SUBTESTS[0].name;
-    let fType = '', fDiff = '', fQuery = '';
+    let fType = '', fDiff = '', fQuery = '', fUse = '';
     const tf = { topicId: '', subtopicId: '' };     // filter materi / sub materi
     let bbPage = 1;
 
@@ -1231,7 +1284,9 @@
       `${global.Topics ? '<button class="btn btn-secondary btn-sm" id="wsTopics">🗂 Materi & Sub Materi</button>' : ''}
        <button class="btn btn-secondary btn-sm" id="wsBulkQ">⚡ Buat Massal</button>
        <button class="btn btn-secondary btn-sm" id="wsImportQ">⬆ Impor</button>
+       <button class="btn btn-secondary btn-sm" id="wsDocQ" title="Baca soal dari PDF/Word, dibantu AI"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="vertical-align:-2px"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M9 14h6M9 17h4"/></svg> Impor PDF/Word</button>
        <button class="btn btn-secondary btn-sm" id="wsExportQ">⬇ Ekspor</button>
+       <button class="btn btn-secondary btn-sm" id="wsSubtests" title="Tambah subtest atau varian">🧩 Subtest</button>
        <button class="btn btn-primary btn-sm" id="wsAddQ">+ Tambah Soal</button>`);
     wsEl.__onBack = () => { closeWorkspace(); if (typeof onDone === 'function') onDone(); };
 
@@ -1242,7 +1297,13 @@
       BankTools.openBulk(user, paintAll, { subtest: activeSub }));
     document.getElementById('wsImportQ').addEventListener('click', () =>
       BankTools.openImport(user, paintAll, { subtest: activeSub }));
+    document.getElementById('wsDocQ').addEventListener('click', () =>
+      DocImport.open(user, paintAll, { subtest: activeSub }));
     document.getElementById('wsExportQ').addEventListener('click', () => openExportMenu());
+    document.getElementById('wsSubtests').addEventListener('click', () => SubtestAdmin.openManager(user, () => {
+      if (!DB.SUBTEST_NAMES.includes(activeSub)) activeSub = DB.SUBTESTS[0].name;
+      paintAll();
+    }));
     const tpBtn = document.getElementById('wsTopics');
     if (tpBtn) tpBtn.addEventListener('click', () => Topics.openManager(user, () => { if (tf.topicId && !Topics.get(tf.topicId)) { tf.topicId = ''; tf.subtopicId = ''; } paintAll(); }, activeSub));
 
@@ -1304,6 +1365,7 @@
                 ${DB.DIFFICULTIES.map(d => `<option value="${d}" ${fDiff === d ? 'selected' : ''}>${d.charAt(0).toUpperCase() + d.slice(1)}</option>`).join('')}
               </select>
               ${global.Topics ? '<span class="qf-topics" id="bbTpBox"></span>' : ''}
+              <select id="bbUse" aria-label="Pemakaian soal">${USAGE_FILTER.map(([v, l]) => `<option value="${v}" ${fUse === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
             </div>
             <div id="bbArea"></div>
           </div>
@@ -1323,6 +1385,7 @@
       });
       document.getElementById('bbType').addEventListener('change', (e) => { fType = e.target.value; bbPage = 1; paintList(); });
       document.getElementById('bbDiff').addEventListener('change', (e) => { fDiff = e.target.value; bbPage = 1; paintList(); });
+      document.getElementById('bbUse').addEventListener('change', (e) => { fUse = e.target.value; bbPage = 1; paintList(); });
       paintTopicFilter();
       if (global.Effects) Effects.enhance(body);
     }
@@ -1339,7 +1402,7 @@
       const all = DB.getQuestions();
       document.getElementById('bbSubList').innerHTML = DB.SUBTESTS.map(s => {
         const n = all.filter(q => q.subject === s.name).length;
-        return `<div class="qb-sub ${activeSub === s.name ? 'is-active' : ''}" data-sub="${UI.esc(s.name)}">
+        return `<div class="qb-sub ${activeSub === s.name ? 'is-active' : ''} ${s.variantOf ? 'is-variant' : ''}" data-sub="${UI.esc(s.name)}">
           <span class="qs-ic">${s.icon}</span>
           <span class="qs-nm">${UI.esc(s.short)}<div class="muted small">${UI.esc(s.group)}</div></span>
           <span class="qs-cnt">${n}</span>
@@ -1363,6 +1426,7 @@
         (q.orderItems || []).map(P).join(' '),
         q.subject, q.questionType, q.difficulty, q.id,
         global.Topics && Topics.labelOf(q) ? Topics.labelOf(q).text : '',
+        (() => { const p = global.Passages && Passages.of(q); return p ? (p.title || '') + ' ' + P(p.html).slice(0, 600) : ''; })(),
         (DB.getUser(q.authorId) || {}).name || ''
       ].join(' '));
     }
@@ -1376,6 +1440,8 @@
       if (fDiff) list = list.filter(q => (q.difficulty || 'sedang') === fDiff);
       if (global.Topics && tf.topicId) list = list.filter(q => Topics.matches(q, tf));
       if (fQuery) list = list.filter(q => DataSearch.matches(questionHaystack(q), fQuery));
+      const usage = DB.questionUsage();
+      list = list.filter(usageOk(usage, fUse)).sort(byUsage(usage));
       const totalMatches = list.length;
       const PAGE = 20;
       const pages = Math.max(1, Math.ceil(totalMatches / PAGE));
@@ -1389,7 +1455,7 @@
             <div class="muted small">${totalMatches} soal cocok${fQuery ? ' (isi soal, opsi, kunci, pembahasan, atribut)' : ` • kelompok ${UI.esc(st ? st.group : '-')}`}</div></div>
         </div>
         ${list.length === 0
-          ? emptyState(fQuery || fType || fDiff || tf.topicId ? 'Tidak ada soal yang cocok dengan pencarian/filter.' : 'Belum ada soal pada kategori ini. Klik "+ Tambah Soal" untuk menambahkan.', '📭')
+          ? emptyState(fQuery || fType || fDiff || fUse || tf.topicId ? 'Tidak ada soal yang cocok dengan pencarian/filter.' : 'Belum ada soal pada kategori ini. Klik "+ Tambah Soal" untuk menambahkan.', '📭')
           : `<div class="q-cards">${list.map(q => { const qs = DB.subtestByName(q.subject); return `
               <div class="q-card" style="padding-left:14px;cursor:default;">
                 <div class="qc-text rt-content">${RichText.render(q.text)}</div>
@@ -1398,7 +1464,9 @@
                   <span class="qc-chip type">${UI.esc(q.questionType || 'Pilihan Ganda')}</span>
                   ${difficultyChip(q.difficulty)}
                   ${global.Topics ? Topics.chipsHtml(q) : ''}
+                  ${global.Passages ? Passages.chip(q) : ''}
                   <span class="qc-chip opt">${UI.esc(answerShapeLabel(q))}</span>
+                  ${usageChipHtml(usage.get(q.id))}
                 </div>
                 <div class="flex-gap mt-2">
                   <button class="btn btn-sm btn-secondary" data-edit-q="${q.id}">Edit</button>
@@ -1417,6 +1485,9 @@
       area.querySelectorAll('[data-edit-q]').forEach(b => b.addEventListener('click', () =>
         openQuestionForm(user, b.dataset.editQ, paintAll, { subtest: activeSub })));
       area.querySelectorAll('[data-del-q]').forEach(b => b.addEventListener('click', () => {
+        // Soal tryout dikelola admin: tutor tidak dapat melepasnya lewat penghapusan.
+        const usedBy = DB.getTryouts().find(c => DB.cbtQuestionIds(c).includes(b.dataset.delQ));
+        if (usedBy && user.role !== 'admin') { UI.toast(`Soal ini dipakai di tryout "${usedBy.title}". Minta admin melepasnya lebih dulu.`, 'error'); return; }
         if (!UI.confirmDialog('Hapus soal ini? Soal juga akan dilepas dari ujian yang memakainya.')) return;
         DB.deleteQuestion(b.dataset.delQ);
         UI.toast('Soal dihapus.');
@@ -1455,12 +1526,47 @@
   function openMonitor(cbtId, user, onDone) {
     const cbt = DB.getCbt(cbtId);
     if (!cbt) { UI.toast('Ujian tidak ditemukan.', 'error'); return; }
-    const body = openWorkspace(`📡 Pemantauan — ${cbt.title}`, 'Memuat ulang otomatis setiap 5 detik');
+    const body = openWorkspace(`📡 Pemantauan — ${cbt.title}`, 'Memuat ulang otomatis setiap 5 detik',
+      global.CbtCatchup ? '<button type="button" class="btn btn-secondary btn-sm" id="wsCatchup">🕘 Susulan & Waktu</button>' : '');
     wsEl.__onBack = () => { stop(); closeWorkspace(); if (typeof onDone === 'function') onDone(); };
+    const ccBtn = wsEl.querySelector('#wsCatchup');
+    if (ccBtn) ccBtn.addEventListener('click', () => CbtCatchup.openPanel(cbt.id, user, () => paint()));
 
     let timer = null;
+    // Koneksi peserta hanya bermakna bila data tersinkron lewat server.
+    const netOn = !!(global.Sync && Sync.isServer());
+    const NET_IC = {
+      ok: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5a10 10 0 0 1 14 0M8.5 16a5 5 0 0 1 7 0"/><circle cx="12" cy="19.5" r="1"/></svg>',
+      warn: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.5 19H8a5 5 0 1 1 .9-9.9A6 6 0 0 1 20 11a4 4 0 0 1-2.5 8Z"/><path d="M12 16v-5M9.5 13.5 12 11l2.5 2.5"/></svg>',
+      bad: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3l18 18"/><path d="M8.6 8.7A5 5 0 0 0 8 19h9.5c.4 0 .8 0 1.1-.1M21.3 16.2A4 4 0 0 0 20 11a6 6 0 0 0-8.6-5.4"/></svg>'
+    };
+    const fmtDur = (ms) => {
+      const s = Math.round((ms || 0) / 1000);
+      if (s < 60) return s + ' dtk';
+      const m = Math.floor(s / 60);
+      return m < 60 ? `${m} mnt ${s % 60} dtk` : `${Math.floor(m / 60)} jam ${m % 60} mnt`;
+    };
+    /** Status koneksi peserta yang sedang mengerjakan: status online langsung + riwayat di attempt. */
+    function connectionOf(a, p) {
+      if (!netOn || !a || a.submittedAt) return null;
+      const n = a.net || {};
+      const live = p && p.net ? p.net : null;
+      const drops = Math.max(Number(n.drops) || 0, live ? Number(live.drops) || 0 : 0);
+      const offMs = Math.max(Number(n.offlineMs) || 0, live ? Number(live.offlineMs) || 0 : 0);
+      const hist = drops ? `Sempat terputus ${drops}× (total ${fmtDur(offMs)})` : '';
+      const saved = n.savedAt ? `jawaban terakhir diterima ${UI.fmtRelative(n.savedAt)}` : 'belum ada jawaban yang diterima';
+      if (!p) return { cls: 'bad', text: 'Tidak terhubung', sub: saved.charAt(0).toUpperCase() + saved.slice(1) + (hist ? '. ' + hist : '') };
+      if (live && live.pending > 0) return { cls: 'warn', text: `${live.pending} perubahan menunggu terkirim`, sub: hist || 'Jawaban sudah aman di perangkat peserta.' };
+      if (drops) return { cls: 'warn', text: 'Tersambung kembali', sub: hist };
+      return { cls: 'ok', text: 'Koneksi baik', sub: n.savedAt ? 'Tersimpan ' + UI.fmtRelative(n.savedAt) : '' };
+    }
+    let ticks = 0;
     paint();
-    timer = setInterval(paint, 5000);
+    timer = setInterval(() => {
+      // Tarik data & status online peserta tiap 10 detik selama pemantauan berlangsung.
+      if (netOn && ++ticks % 2 === 0) Sync.syncNow('monitor');
+      paint();
+    }, 5000);
     function stop() { if (timer) clearInterval(timer); timer = null; }
 
     function paint() {
@@ -1469,9 +1575,12 @@
       const attempts = DB.getCbtAttemptsByCbt(cbt.id);
       const byStudent = new Map(attempts.map(a => [a.studentId, a]));
       const sec = cbt.security || {};
+      const pres = new Map((global.Presence ? Presence.getAll() : []).map(r => [r.userId, r]));
       const working = attempts.filter(a => !a.submittedAt).length;
       const finished = attempts.filter(a => a.submittedAt).length;
       const totalVio = attempts.reduce((n, a) => n + (a.violations || []).length, 0);
+      const nets = new Map(students.map(s => [s.id, connectionOf(byStudent.get(s.id), pres.get(s.id))]));
+      const netBad = [...nets.values()].filter(n => n && n.cls !== 'ok').length;
 
       body.innerHTML = `
         <div class="stats-grid">
@@ -1479,6 +1588,7 @@
           <div class="stat-card accent-warning"><div class="label">Sedang Mengerjakan</div><div class="value">${working}</div></div>
           <div class="stat-card accent-success"><div class="label">Sudah Selesai</div><div class="value">${finished}</div></div>
           <div class="stat-card accent-danger"><div class="label">Total Pelanggaran</div><div class="value">${totalVio}</div></div>
+          ${netOn ? `<div class="stat-card accent-danger"><div class="label">Koneksi Bermasalah</div><div class="value">${netBad}</div><div class="sub">terputus, tertunda, atau sempat putus</div></div>` : ''}
         </div>
 
         <div class="card">
@@ -1495,7 +1605,7 @@
         </div>
 
         <div class="card">
-          <div class="card-header">${UI.secHead('👥', `Status Peserta (${students.length})`, 'Kartu merah menandai pelanggaran tinggi')}</div>
+          <div class="card-header">${UI.secHead('👥', `Status Peserta (${students.length})`, netOn ? 'Kartu merah: pelanggaran tinggi atau peserta tidak terhubung. Status koneksi diperbarui ±15–50 detik.' : 'Kartu merah menandai pelanggaran tinggi')}</div>
           ${students.length === 0 ? emptyState('Belum ada peserta yang ditargetkan ujian ini.', '👥') : `
           <div class="mon-grid">
             ${students.map(s => {
@@ -1505,9 +1615,11 @@
               let statusBadge = '<span class="badge badge-gray">Belum Mulai</span>';
               if (a && a.submittedAt) statusBadge = `<span class="badge badge-success">Selesai • ${a.score ?? 0}</span>`;
               else if (a) statusBadge = '<span class="badge badge-warning">Mengerjakan</span>';
-              return `<div class="mon-card ${risk} ${a && a.submittedAt ? 'done' : ''}">
+              const cn = nets.get(s.id);
+              const netHtml = cn ? `<div class="mon-net is-${cn.cls}">${NET_IC[cn.cls]}<span>${UI.esc(cn.text)}${cn.sub ? `<small>${UI.esc(cn.sub)}</small>` : ''}</span></div>` : '';
+              return `<div class="mon-card ${risk} ${a && a.submittedAt ? 'done' : ''} ${cn && cn.cls === 'bad' ? 'net-bad' : ''}">
                 <div class="mc-top">
-                  <div class="avatar">${UI.initials(s.name)}</div>
+                  <div class="avatar">${AV(s)}</div>
                   <div style="flex:1;min-width:0;">
                     <div class="mc-nm">${UI.esc(s.name)}</div>
                     <div class="mc-mt">${UI.esc(s.kelas || '-')}</div>
@@ -1515,6 +1627,8 @@
                 </div>
                 ${statusBadge}
                 ${a ? `<div class="muted small mt-1">Mulai ${UI.fmtDateTime(a.startedAt)}${a.currentSection != null ? ` • bagian ${a.currentSection + 1}` : ''}</div>` : ''}
+                ${netHtml}
+                ${a && a.submittedAt && a.net && a.net.drops ? `<div class="muted small mt-1">Sempat terputus ${a.net.drops}× selama ujian (total ${fmtDur(a.net.offlineMs)}); jawaban tetap terkirim.</div>` : ''}
                 ${vios.length ? `
                   <div class="mt-1"><span class="badge badge-warning">${vios.length} pelanggaran</span></div>
                   <div class="vio-list">
@@ -1534,8 +1648,11 @@
   function openResults(cbtId, user, onDone) {
     const cbt = DB.getCbt(cbtId);
     if (!cbt) { UI.toast('Ujian tidak ditemukan.', 'error'); return; }
-    const body = openWorkspace(`📊 Hasil — ${cbt.title}`, 'Nilai keseluruhan dan rincian per subtest');
+    const body = openWorkspace(`📊 Hasil — ${cbt.title}`, 'Nilai keseluruhan dan rincian per subtest',
+      global.CbtCatchup ? '<button type="button" class="btn btn-secondary btn-sm" id="wsCatchup">🕘 Susulan & Waktu</button>' : '');
     wsEl.__onBack = () => { closeWorkspace(); if (typeof onDone === 'function') onDone(); };
+    const ccBtn = wsEl.querySelector('#wsCatchup');
+    if (ccBtn) ccBtn.addEventListener('click', () => CbtCatchup.openPanel(cbt.id, user, () => { if (wsEl) openResults(cbtId, user, onDone); }));
 
     const sections = DB.cbtSections(cbt);
     if (global.Scoring) Scoring.recomputeCbt(cbt.id);
@@ -1543,7 +1660,10 @@
       .map(a => global.Scoring ? Scoring.ensureFresh(a) : a);
     const ptsMode = !!(global.Scoring && Scoring.usesPoints(cbt));
     const fmtN = global.Scoring ? Scoring.fmtNum : String;
-    const maxTotal = ptsMode ? Object.values(Scoring.maxPointsMap(cbt)).reduce((n, v) => n + v, 0) : 800;
+    // Tryout dengan kelompok pilihan: poin maksimal mengikuti bagian yang dikerjakan peserta.
+    const attemptMax = attempts.map(a => (a.scoring && a.scoring.points ? Number(a.scoring.points.max) : 0)).filter(n => n > 0);
+    const maxTotal = !ptsMode ? 800 : (DB.cbtChoiceGroups(cbt).length && attemptMax.length ? Math.max(...attemptMax)
+      : Object.values(Scoring.maxPointsMap(cbt)).reduce((n, v) => n + v, 0));
     const scoreOf = a => (ptsMode && a.scoring && a.scoring.points) ? a.scoring.points.earned
       : (a.scoring ? a.scoring.scaled200_800 : (a.score || 0));
     const scoredAttempts = attempts.filter(a => scoreOf(a) != null);
@@ -1585,6 +1705,14 @@
         <div class="stat-card accent-warning"><div class="label">Tertinggi (${scaleLbl})</div><div class="value">${best == null ? '-' : fmtN(best)}</div></div>
         <div class="stat-card accent-danger"><div class="label">Terendah (${scaleLbl})</div><div class="value">${worst == null ? '-' : fmtN(worst)}</div></div>
       </div>
+      ${(() => {
+        if (!global.CbtCatchup || Date.now() < cbt.startAt) return '';
+        const cc = CbtCatchup.counts(cbt);
+        if (!cc.none && !cc.open) return '';
+        return `<div class="cc-alert" role="status"><span aria-hidden="true">🕘</span><div><strong>${cc.open ? `${cc.open} mentee belum mengirim jawaban` : ''}${cc.open && cc.none ? ' • ' : ''}${cc.none ? `${cc.none} mentee belum mengerjakan` : ''}</strong>
+          <div class="muted small">Beri ujian susulan, tambah waktu, atau kirim jawaban yang sudah tersimpan.</div></div>
+          <button type="button" class="btn btn-sm btn-primary" data-cc-open>Atur susulan</button></div>`;
+      })()}
       ${global.Remedial ? Remedial.resultsCardHtml(cbt, user) : ''}
       ${ptsMode ? `<div class="alert alert-info small"><strong>${UI.esc(Scoring.describe(cbt))}.</strong>
         Benar mendapat poin penuh, kosong 0. ${essayQids.length ? `Ujian ini memuat ${essayQids.length} soal esai — beri poinnya lewat tombol <strong>✍️ Nilai Esai</strong> pada tabel peserta.` : ''}
@@ -1612,6 +1740,8 @@
     const kelasList = [...new Set(attempts.map(a => (DB.getUser(a.studentId) || {}).kelas).filter(Boolean))];
     const rmOpen = body.querySelector('[data-rm-open]');
     if (rmOpen) rmOpen.addEventListener('click', () => Remedial.openPanel(cbt.id, user, () => { if (wsEl) openResults(cbtId, user, onDone); }));
+    const ccOpen = body.querySelector('[data-cc-open]');
+    if (ccOpen) ccOpen.addEventListener('click', () => CbtCatchup.openPanel(cbt.id, user, () => { if (wsEl) openResults(cbtId, user, onDone); }));
     const rmParent = body.querySelector('[data-rm-parent]');
     if (rmParent) rmParent.addEventListener('click', () => openResults(rmParent.dataset.rmParent, user, onDone));
     DataSearch.mount({
@@ -1679,8 +1809,8 @@
     const cbt = DB.getCbt(attempt.cbtId);
     if (!cbt || !global.Scoring) return;
     const student = DB.getUser(attempt.studentId) || {};
-    const maxMap = Scoring.maxPointsMap(cbt);
-    const essays = DB.cbtSections(cbt).flatMap(s => s.questionIds).map(id => DB.getQuestion(id))
+    const maxMap = Scoring.maxPointsMap(cbt, Scoring.questionMap(cbt, attempt));
+    const essays = DB.attemptSections(cbt, attempt).flatMap(s => s.questionIds).map(id => DB.getQuestion(id))
       .filter(q => q && (q.questionType || '') === 'Esai');
     if (!essays.length) { UI.toast('Ujian ini tidak memiliki soal esai.', 'info'); return; }
     const cur = Object.assign({}, attempt.essayPoints || {});
@@ -1755,7 +1885,11 @@
           <div class="flex-gap">
             <button class="btn btn-secondary btn-sm" id="bsBulkBtn">⚡ Buat Massal</button>
             <button class="btn btn-secondary btn-sm" id="bsImportBtn">⬆ Impor</button>
+            <button class="btn btn-secondary btn-sm" id="bsDocBtn" title="Baca soal dari PDF/Word, dibantu AI"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="vertical-align:-2px"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M9 14h6M9 17h4"/></svg> Impor PDF/Word</button>
             <button class="btn btn-secondary btn-sm" id="bsExportBtn">⬇ Ekspor</button>
+            <button class="btn btn-secondary btn-sm" id="bsDupBtn" title="Cari soal & teks bacaan yang sama atau sangat mirip">🔁 Cek Soal Ganda</button>
+            <button class="btn btn-secondary btn-sm" id="bsPsgBtn" title="Teks bacaan yang dipakai bersama beberapa soal">📖 Teks Bacaan (${DB.getPassages().length})</button>
+            <button class="btn btn-secondary btn-sm" id="bsSubBtn" title="Tambah subtest atau varian, mis. LBI Saintek & Soshum">🧩 Kelola Subtest</button>
             <button class="btn btn-secondary btn-sm" id="bsAddBtn">+ Tambah Soal</button>
             <button class="btn btn-primary btn-sm" id="bsOpenBtn">📖 Buka Soal Tersedia</button>
           </div>
@@ -1766,8 +1900,8 @@
             const easy = list.filter(q => q.difficulty === 'mudah').length;
             const mid = list.filter(q => (q.difficulty || 'sedang') === 'sedang').length;
             const hard = list.filter(q => q.difficulty === 'sulit').length;
-            return `<div class="tgt-box ripple-host" data-open-sub="${UI.esc(s.name)}" style="cursor:pointer;display:block;">
-              <div class="tgt-name">${s.icon} ${UI.esc(s.short)}</div>
+            return `<div class="tgt-box ripple-host ${s.variantOf ? 'is-variant' : ''}" data-open-sub="${UI.esc(s.name)}" style="cursor:pointer;display:block;">
+              <div class="tgt-name">${s.icon} ${UI.esc(s.short)}${s.variantOf ? ` <span class="sbm-tag">varian ${UI.esc((DB.BASE_SUBTESTS.find(b => b.code === s.variantOf) || {}).short || '')}</span>` : (s.custom ? ' <span class="sbm-tag">tambahan</span>' : '')}</div>
               <div class="tgt-meta">${UI.esc(s.group)} • ${list.length} soal</div>
               <div class="qc-tags" style="margin-top:6px;">
                 <span class="qc-chip d-mudah">${easy} mudah</span>
@@ -1792,7 +1926,11 @@
     document.getElementById('bsAddBtn').addEventListener('click', () => openQuestionForm(user, null, reload));
     document.getElementById('bsBulkBtn').addEventListener('click', () => BankTools.openBulk(user, reload));
     document.getElementById('bsImportBtn').addEventListener('click', () => BankTools.openImport(user, reload));
+    document.getElementById('bsDocBtn').addEventListener('click', () => DocImport.open(user, reload));
     document.getElementById('bsExportBtn').addEventListener('click', () => BankTools.exportQuestions(null, 'xlsx'));
+    document.getElementById('bsDupBtn').addEventListener('click', () => Duplicates.openQuestionCheck(user, reload));
+    document.getElementById('bsPsgBtn').addEventListener('click', () => Passages.openManager(user, reload));
+    document.getElementById('bsSubBtn').addEventListener('click', () => SubtestAdmin.openManager(user, reload));
     /* Klik kartu subtest membuka browser LANGSUNG pada subtest itu; dulu
      * nama subtest di data-open-sub dibuang sehingga selalu mendarat di PU. */
     container.querySelectorAll('[data-open-sub]').forEach(b => b.addEventListener('click', () =>
@@ -1801,7 +1939,7 @@
   }
 
   global.CbtAdmin = {
-    renderCbtHome, renderBankHome, openWizard, openBankBrowser, openMonitor, openResults,
+    renderCbtHome, renderBankHome, openWizard, openBankBrowser, openMonitor, openResults, usageChipHtml, byUsage,
     openQuestionForm, closeWorkspace, openEssayGrading
   };
 })(window);

@@ -80,6 +80,10 @@
 
       ${Shared.motivationHtml('siswa')}
 
+      ${global.SessionReviews ? `<div id="ovReviewPrompt">${SessionReviews.promptCardHtml(user)}</div>` : ''}
+
+      ${global.Tryout ? Tryout.studentCardHtml(user) : ''}
+
       <div class="card">
         <div class="card-header">
           ${UI.secHead('🏅', `Level ${stats.level}`, `${stats.points} poin • ${Math.max(0, stats.nextLevelAt - stats.points)} poin lagi menuju Level ${stats.level + 1}`)}
@@ -142,6 +146,12 @@
 
     StreakAPI.bindWidget(container);
     Verses.bindCard(container);
+    const rvBox = container.querySelector('#ovReviewPrompt');
+    if (rvBox) {
+      const paintRv = () => { rvBox.innerHTML = SessionReviews.promptCardHtml(user); SessionReviews.bind(rvBox, user, paintRv); };
+      SessionReviews.bind(rvBox, user, paintRv);
+    }
+    if (global.Tryout) Tryout.bindStudentCard(container);
     const viewAll = document.getElementById('viewAllAsg');
     if (viewAll) viewAll.addEventListener('click', () => Dashboard.navigate('assignments'));
     const goLb = document.getElementById('goLeaderboard');
@@ -198,7 +208,7 @@
     const asgCount = sid ? DB.studentContent('assignment', sid, c.id).length : DB.getAssignmentsByCourse(c.id).length;
     return `
       <div class="course-card">
-        <div class="course-banner ${UI.bannerClass(idx)}">${UI.esc((c.title || '?').slice(0, 1).toUpperCase())}</div>
+        <div class="course-banner ${UI.bannerClass(idx)}">${UI.esc(DB.courseMark(c))}</div>
         <div class="course-body">
           <h4>${UI.esc(c.title)}</h4>
           <div class="meta">${UI.esc(c.category || 'Umum')} • ${UI.esc(t ? t.name : '-')}</div>
@@ -243,7 +253,7 @@
         <div class="alert alert-info" style="margin-bottom:0;">
           🔐 <strong>Kelas berpassword.</strong> Penempatan kelas utama diatur oleh <strong>Admin</strong>.
           Di halaman ini Anda masih bisa bergabung sendiri, tetapi kelas bertanda <strong>Terkunci</strong>
-          memerlukan password dari admin atau guru pengajarnya.
+          memerlukan password dari admin atau tutor pengajarnya.
         </div>
       </div>
 
@@ -268,7 +278,7 @@
         const locked = DB.hasCoursePassword(c.id);
         return `<div class="course-card">
           <div class="course-banner ${UI.bannerClass(i)}">
-            ${UI.esc((c.title || '?').slice(0, 1).toUpperCase())}
+            ${UI.esc(DB.courseMark(c))}
             <span class="lock-chip">${locked ? '🔒 Terkunci' : '🔓 Terbuka'}</span>
           </div>
           <div class="course-body">
@@ -278,7 +288,7 @@
             ${locked && !enrolled ? '<div class="muted small">Butuh password kelas untuk bergabung.</div>' : ''}
           </div>
           <div class="course-footer">
-            <span>${DB.getEnrollmentsByCourse(c.id).length} siswa</span>
+            <span>${DB.getEnrollmentsByCourse(c.id).length} mentee</span>
             ${enrolled
               ? '<span class="badge badge-success">Sudah Bergabung</span>'
               : `<button class="btn btn-sm btn-primary" data-enroll="${c.id}">${locked ? '🔒 Masukkan Password' : 'Gabung'}</button>`}
@@ -291,13 +301,13 @@
         const course = DB.getCourse(courseId);
         if (!course) return;
         const join = () => {
-          DB.enroll(courseId, user.id);
+          DB.enroll(courseId, user.id, 'self');
           UI.toast(`Berhasil bergabung ke kelas ${course.title}. 🎉`);
           // Beritahu guru pengajar + orang tua siswa agar data tetap sinkron
           if (course.teacherId) {
             DB.addNotification({
               userId: course.teacherId, type: 'kelas', icon: '👋',
-              title: 'Siswa baru bergabung',
+              title: 'Mentee baru bergabung',
               body: `${user.name} bergabung ke kelas ${course.title}.`,
               link: 'courses'
             });
@@ -337,7 +347,7 @@
       </div>
       <div class="card">
         <h3 class="mt-0">${UI.esc(course.title)}</h3>
-        <div class="muted small">${UI.esc(course.category || 'Umum')} • Guru: ${UI.esc(teacher ? teacher.name : '-')}</div>
+        <div class="muted small">${UI.esc(course.category || 'Umum')} • Tutor: ${UI.esc(teacher ? teacher.name : '-')}</div>
         <p class="mt-2">${UI.esc(course.description)}</p>
       </div>
 
@@ -372,20 +382,20 @@
       btn.classList.add('active');
       const tab = btn.dataset.tab;
       const el = document.getElementById('tabContent');
-      if (global.Whiteboard) Whiteboard.destroy();
+      if (global.WbHub) WbHub.destroy();
       if (tab === 'materials') renderCourseMaterials(el, course, user);
       else if (tab === 'modules') renderCourseModules(el, course, user);
       else if (tab === 'recordings') renderCourseRecordings(el, course, user);
       else if (tab === 'assignments') renderCourseAssignments(el, course, user);
       else if (tab === 'cbts') renderCourseCbts(el, course, user);
-      else if (tab === 'whiteboard') Whiteboard.mount({ container: el, course, user });
+      else if (tab === 'whiteboard') WbHub.render({ container: el, course, user });
       else if (tab === 'attendance') renderCourseAttendance(el, course, user);
     }));
     renderCourseMaterials(document.getElementById('tabContent'), course, user);
   }
 
   function renderCourseMaterials(el, course, user) {
-    const materials = DB.studentContent('material', user.id, course.id).slice().sort((a, b) => a.createdAt - b.createdAt);
+    const materials = DB.sortContent(DB.studentContent('material', user.id, course.id));
     el.innerHTML = `
       <div class="card">
         <div class="card-header"><h3>Materi Pembelajaran</h3></div>
@@ -396,18 +406,15 @@
       container: el.querySelector('#matSearch'),
       items: materials,
       placeholder: 'Cari judul atau isi materi…',
-      fields: m => [m.title, DataSearch.plain(m.content || ''), m.link, global.Topics && Topics.labelOf(m) ? Topics.labelOf(m).text : '', (DB.getUser(m.authorId || m.createdBy) || {}).name, UI.fmtDate(m.createdAt)],
-      sorts: [
-        { key: 'old', label: 'Urutan pertemuan', cmp: (a, b) => (a.createdAt || 0) - (b.createdAt || 0) },
-        { key: 'new', label: 'Terbaru', cmp: (a, b) => (b.createdAt || 0) - (a.createdAt || 0) }
-      ],
+      fields: m => [m.title, DataSearch.plain(m.content || ''), m.link, global.Topics && Topics.labelOf(m) ? Topics.labelOf(m).text : '', (DB.getUser(m.authorId || m.createdBy) || {}).name, UI.fmtDate(DB.contentWhen(m))],
+      sorts: ContentEditor.orderSorts(),
       pageSize: 10,
-      empty: 'Guru belum mengunggah materi.',
+      empty: 'Tutor belum mengunggah materi.',
       render: (rows, ctx) => rows.map(m => `
             <div class="list-item">
-              <div class="title">${ctx.highlight(m.title)}</div>
+              <div class="flex-between"><div class="title">${ctx.highlight(m.title)}</div>${ContentEditor.orderControlsHtml('material', m, materials, user, course)}</div>
               ${global.Topics ? Topics.chipsHtml(m) : ''}
-              <div class="meta">${credit(m, course)} • ${UI.fmtDate(m.createdAt)}</div>
+              <div class="meta">${credit(m, course)} • 🗓️ ${UI.fmtDateTime(DB.contentWhen(m))}</div>
               <div class="content rt-content">${RichText.render(m.content || '')}</div>
               ${m.link ? `<div class="mt-1"><a href="${UI.esc(m.link)}" target="_blank" rel="noopener">Buka tautan →</a></div>` : ''}
               <div class="mt-1">${Arena.readButtonHtml(user, 'mat:' + m.id)}</div>
@@ -605,6 +612,9 @@
 
       if (sub) DB.updateSubmission(sub.id, AutoGrader.invalidateOnAnswerChange(sub, payload));
       else DB.addSubmission(Object.assign({ assignmentId, studentId: user.id }, payload));
+      // Antrean kirim langsung ditulis ke perangkat; bila offline terkirim otomatis saat sinyal kembali.
+      if (global.Sync && Sync.saveNow) Sync.saveNow();
+      const offline = !!(global.SafeSave && !SafeSave.net().online);
       try { localStorage.removeItem(draftKey); } catch (e) {}
       if (draftTimer) clearTimeout(draftTimer);
 
@@ -624,9 +634,8 @@
         body: `${asg.title}${course ? ' • ' + DB.courseTitle(course) : ''}.`,
         link: 'anak-tugas'
       }));
-      UI.toast(payload.grade != null
-        ? `Jawaban terkirim. Nilai otomatis: ${payload.grade}. 🚀`
-        : 'Jawaban terkirim. 🚀', 'success');
+      UI.toast(offline ? 'Sinyal sedang putus. Jawaban tersimpan di perangkat ini dan terkirim otomatis saat sinyal kembali.'
+        : payload.grade != null ? `Jawaban terkirim. Nilai otomatis: ${payload.grade}. 🚀` : 'Jawaban terkirim. 🚀', offline ? 'info' : 'success');
       Editor.setHost(null);
       UI.modal.close();
       const currentKey = (document.querySelector('.side-nav a.active') || {}).dataset
@@ -945,13 +954,19 @@
               <input name="phone" value="${UI.esc(user.phone || '')}" placeholder="08xxxxxxxxxx" /></div>
           </div>
           <div class="form-row">
-            <div class="form-group"><label>Kelas</label>
-              <input name="kelas" value="${UI.esc(user.kelas || '')}" /></div>
+            <div class="form-group"><label>Kelas Utama</label>
+              <input value="${UI.esc(user.kelas || 'Belum ditempatkan')}" readonly aria-describedby="pfKelasHint" />
+              <div class="muted small" id="pfKelasHint">Ditentukan admin. Kelas subtest mengikuti kelas utama secara otomatis.</div></div>
             <div class="form-group"><label>🎓 Universitas Impian</label>
               <input name="targetUniv" value="${UI.esc(user.targetUniv || '')}" placeholder="mis. Universitas Indonesia" /></div>
           </div>
-          <div class="form-group"><label>Jurusan Impian</label>
-            <input name="targetMajor" value="${UI.esc(user.targetMajor || '')}" placeholder="mis. Teknik Informatika" /></div>
+          <div class="form-row">
+            <div class="form-group"><label>Jurusan Impian</label>
+              <input name="targetMajor" value="${UI.esc(user.targetMajor || '')}" placeholder="mis. Teknik Informatika" /></div>
+            <div class="form-group"><label>Status Pendidikan</label>
+              <input value="${UI.esc(DB.eduStatusLabel(DB.getUser(user.id)?.eduStatus))}" readonly aria-describedby="pfEduHint" />
+              <div class="muted small" id="pfEduHint">Ditentukan admin. ${UI.esc(DB.absenceRuleText(DB.getUser(user.id)?.eduStatus))}</div></div>
+          </div>
           ${ProfileFields.profileExtraFields(DB.getUser(user.id))}
           <div class="form-group"><label>Password Baru (kosongkan jika tidak diubah)</label>
             <input name="password" type="password" minlength="6" /></div>
@@ -985,7 +1000,6 @@
         name: fd.get('name').trim(),
         email: fd.get('email').trim(),
         phone: (fd.get('phone') || '').trim(),
-        kelas: fd.get('kelas').trim(),
         targetUniv: (fd.get('targetUniv') || '').trim(),
         targetMajor: (fd.get('targetMajor') || '').trim()
       };
@@ -1006,16 +1020,16 @@
 
   /* ========== Course detail extra tabs ========== */
   function renderCourseModules(el, course, user) {
-    const modules = DB.studentContent('module', user.id, course.id);
+    const modules = DB.sortContent(DB.studentContent('module', user.id, course.id));
     el.innerHTML = `
       <div class="card">
         <div class="card-header"><h3>Modul Pembelajaran</h3></div>
         ${modules.length === 0 ? emptyState('Belum ada modul.') : modules.map(m => `
           <div class="module-card">
             <div class="module-head">
-              <h4>${UI.esc(m.title)}</h4>
+              <div class="flex-between"><h4>${UI.esc(m.title)}</h4>${ContentEditor.orderControlsHtml('module', m, modules, user, course)}</div>
               ${global.Topics ? Topics.chipsHtml(m) : ''}
-              <div class="meta">${credit(m, course)} • ${UI.esc(m.description || '')} • ${(m.sections || []).length} bagian</div>
+              <div class="meta">${credit(m, course)} • ${UI.esc(m.description || '')} • ${(m.sections || []).length} bagian • 🗓️ ${UI.fmtDateTime(DB.contentWhen(m))}</div>
             </div>
             <div class="module-body">
               ${(m.sections || []).map(s => `
@@ -1033,7 +1047,7 @@
   }
 
   function renderCourseRecordings(el, course, user) {
-    const recs = DB.studentContent('recording', user.id, course.id).slice().sort((a, b) => b.recordedAt - a.recordedAt);
+    const recs = DB.sortContent(DB.studentContent('recording', user.id, course.id));
     el.innerHTML = `
       <div class="card">
         <div class="card-header"><h3>Rekaman Kelas</h3></div>
@@ -1041,9 +1055,9 @@
           <div class="list-item">
             <div class="flex-between">
               <div class="title">${UI.esc(r.title)}</div>
-              <span class="muted small">${UI.fmtDate(r.recordedAt)} • ${UI.fmtDuration(r.duration)}</span>
+              ${ContentEditor.orderControlsHtml('recording', r, recs, user, course)}
             </div>
-            <div class="meta">${credit(r, course)}</div>
+            <div class="meta">${credit(r, course)} • 🗓️ ${UI.fmtDateTime(DB.contentWhen(r))} • ${UI.fmtDuration(r.duration)}</div>
             ${Shared.videoEmbedHtml(r.url)}
             ${r.notes ? `<div class="content rt-content">${RichText.render(r.notes)}</div>` : ''}
           </div>`).join('')}
@@ -1070,16 +1084,17 @@
     const inClass = !!(opts && opts.inClass);
     const attempt = DB.getCbtAttemptByStudent(c.id, user.id);
     const now = Date.now();
-    const before = now < c.startAt;
-    const after = now > c.endAt;
+    // Jadwal efektif: ujian susulan / tambahan waktu memperluas jadwal untuk mentee ini.
+    const win = DB.cbtWindowFor(c, user.id);
+    const before = now < win.startAt;
+    const after = now > win.endAt;
     const done = attempt && attempt.submittedAt;
-    const sections = DB.cbtSections(c);
-    const qCount = DB.cbtQuestionIds(c).length;
+    const plan = DB.cbtPlan(c, attempt);
     const sec = c.security || {};
 
     let badge = '<span class="badge badge-info">Tersedia</span>';
     let btn = `<button class="btn btn-sm btn-primary" data-start="${c.id}">Mulai Ujian</button>`;
-    if (before) { badge = `<span class="badge badge-gray">Belum Dibuka (${UI.fmtDateTime(c.startAt)})</span>`; btn = '<button class="btn btn-sm btn-secondary" disabled>Belum Dibuka</button>'; }
+    if (before) { badge = `<span class="badge badge-gray">Belum Dibuka (${UI.fmtDateTime(win.startAt)})</span>`; btn = '<button class="btn btn-sm btn-secondary" disabled>Belum Dibuka</button>'; }
     else if (done) {
       const doneAttempt = global.Scoring ? Scoring.ensureFresh(attempt) : attempt;
       badge = `<span class="badge badge-success">Skor: ${UI.esc(global.Scoring && doneAttempt.scoring
@@ -1105,14 +1120,16 @@
       <div class="meta">
         ${inClass ? `${credit(c, DB.getCourse(c.courseId))} • ` : ''}
         ${c.subtestMode === 'full' ? '<span class="badge badge-warning">Gabungan 7 Subtest</span> ' : ''}
-        ${qCount} soal • ${sections.length} bagian • ${c.durationMinutes} menit •
+        ${plan.questions} soal • ${plan.parts} bagian • ${c.durationMinutes} menit •
         ${UI.fmtDateTime(c.startAt)} s.d. ${UI.fmtDateTime(c.endAt)}
       </div>
+      ${win.ext && !done ? `<div class="cbt-ext-note">${win.ext.kind === 'susulan' ? '🗓️ Ujian susulan untukmu' : `⏱️ Tambahan waktu ${Number(win.ext.minutes) || 0} menit`}: ${UI.fmtDateTime(win.startAt)} s.d. ${UI.fmtDateTime(win.endAt)}</div>` : ''}
       ${c.description ? `<div class="content">${UI.esc(c.description)}</div>` : ''}
-      ${sections.length > 1 ? `<div class="exam-secbar" style="margin:8px 0;">
-        ${sections.map((s, i) => {
-          const st = DB.subtestByName(s.subtest);
-          return `<span class="esb">${i + 1}. ${st ? st.icon : '📘'} ${UI.esc(st ? st.short : s.subtest)}</span>`;
+      ${plan.parts > 1 || plan.items.some(it => it.group) ? `<div class="exam-secbar" style="margin:8px 0;">
+        ${plan.items.map((it, i) => {
+          if (it.group) return `<span class="esb is-choice" title="Pilih salah satu sebelum mulai">${i + 1}. 🧭 ${it.group.options.map(o => UI.esc((DB.subtestByName(o.subtest) || {}).short || o.subtest)).join(' / ')}</span>`;
+          const st = DB.subtestByName(it.section.subtest);
+          return `<span class="esb">${i + 1}. ${st ? st.icon : '📘'} ${UI.esc(st ? st.short : it.section.subtest)}</span>`;
         }).join('')}
       </div>` : ''}
       ${secBadges.length ? `<div class="flex-gap" style="margin-bottom:8px;">
@@ -1161,10 +1178,7 @@
       fields: m => { const c = DB.getCourse(m.courseId);
         return [m.title, c ? DB.courseTitle(c) : '', c ? c.subtest : '', (m.sections || []).map(x => x.title + ' ' + DataSearch.plain(x.content || ''))]; },
       filters: [{ key: 'course', label: 'Semua kelas', get: m => m.courseId, options: courses.map(c => ({ value: c.id, label: DB.courseTitle(c) })) }],
-      sorts: [
-        { key: 'new', label: 'Terbaru', cmp: (a, b) => (b.createdAt || 0) - (a.createdAt || 0) },
-        { key: 'title', label: 'Judul A–Z', cmp: (a, b) => a.title.localeCompare(b.title) }
-      ],
+      sorts: ContentEditor.courseOrderSorts(),
       pageSize: 8,
       empty: 'Belum ada modul.',
       render: (rows, ctx) => rows.map(m => {
@@ -1174,7 +1188,7 @@
             <div class="module-head">
               <h4>${ctx.highlight(m.title)}</h4>
               ${global.Topics ? Topics.chipsHtml(m) : ''}
-              <div class="meta">${UI.esc(c ? DB.courseTitle(c) : '-')} • ${credit(m, c)} • ${(m.sections || []).length} bagian</div>
+              <div class="meta">${UI.esc(c ? DB.courseTitle(c) : '-')} • ${credit(m, c)} • ${(m.sections || []).length} bagian • 🗓️ ${UI.fmtDateTime(DB.contentWhen(m))}</div>
             </div>
             <div class="module-body">
               ${(m.sections || []).map(x => `
@@ -1192,7 +1206,7 @@
   function renderRekamanSection(container, user) {
     const enrolled = DB.getEnrollmentsByStudent(user.id).map(e => e.courseId);
     const courses = enrolled.map(cid => DB.getCourse(cid)).filter(Boolean);
-    const recs = DB.studentContent('recording', user.id).sort((a, b) => b.recordedAt - a.recordedAt);
+    const recs = DB.studentContent('recording', user.id).sort(ContentEditor.courseOrderSorts()[0].cmp);
     container.innerHTML = `
       <div class="card">
         <div class="card-header">
@@ -1214,7 +1228,7 @@
         return `<div class="list-item">
           <div class="flex-between">
             <div class="title">${UI.esc(r.title)}</div>
-            <span class="muted small">${UI.esc(c ? c.title : '-')} • ${UI.fmtDate(r.recordedAt)}</span>
+            <span class="muted small">${UI.esc(c ? DB.courseTitle(c) : '-')} • ${UI.fmtDateTime(DB.contentWhen(r))}</span>
           </div>
           ${Shared.videoEmbedHtml(r.url)}
           ${r.notes ? `<div class="content">${UI.esc(r.notes)}</div>` : ''}
@@ -1247,7 +1261,7 @@
       </div>
     `;
     const now = Date.now();
-    const stateOf = (c) => doneIds.has(c.id) ? 'done' : (c.endAt < now ? 'missed' : (c.startAt <= now ? 'live' : 'upcoming'));
+    const stateOf = (c) => { const w = DB.cbtWindowFor(c, user.id); return doneIds.has(c.id) ? 'done' : (w.endAt < now ? 'missed' : (w.startAt <= now ? 'live' : 'upcoming')); };
     DataSearch.mount({
       container: container.querySelector('#cbtSearch'),
       items: cbts,
@@ -1277,7 +1291,7 @@
   function renderPaymentsSection(container, user) {
     const payments = DB.getPaymentsByStudent(user.id).slice().sort((a, b) => b.createdAt - a.createdAt);
     const paid = payments.filter(p => p.status === 'lunas').reduce((s, p) => s + (p.amount || 0), 0);
-    const pending = payments.filter(p => p.status !== 'lunas').reduce((s, p) => s + (p.amount || 0), 0);
+    const pending = payments.filter(p => p.status !== 'lunas' && p.status !== 'dibatalkan').reduce((s, p) => s + (p.amount || 0), 0);
 
     container.innerHTML = `
       <div class="finance-summary">
@@ -1313,11 +1327,13 @@
       pageSize: 15,
       empty: 'Belum ada pembayaran.',
       render: (rows, ctx) => `<div class="table-wrap"><table class="table">
-          <thead><tr><th>Tanggal</th><th>Kelas/Keterangan</th><th>Jumlah</th><th>Metode</th><th>Status</th><th>Catatan</th></tr></thead>
+          <thead><tr><th>Tanggal</th><th>Jenis</th><th>Kelas/Keterangan</th><th>Jumlah</th><th>Metode</th><th>Status</th><th>Catatan</th></tr></thead>
           <tbody>${rows.map(p => {
             const c = p.courseId ? DB.getCourse(p.courseId) : null;
+            const k = DB.paymentKindMeta(DB.paymentKind(p));
             return `<tr>
               <td>${UI.fmtDate(p.paidAt || p.createdAt)}</td>
+              <td>${UI.esc(k.icon + ' ' + k.label)}${p.fineReason ? `<div class="muted small">${ctx.highlight(p.fineReason)}</div>` : ''}</td>
               <td>${ctx.highlight(c ? DB.courseTitle(c) : 'Umum')}</td>
               <td><strong>${UI.fmtRp(p.amount)}</strong></td>
               <td>${ctx.highlight(p.method || '-')}</td>

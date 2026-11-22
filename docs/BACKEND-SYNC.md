@@ -25,6 +25,7 @@ Tidak ada password, token database, atau service key di repositori. Kunci Supaba
 | `TURSO_AUTH_TOKEN` | ya | token database Turso |
 | `ADMIN_PASSWORD` | tidak | menimpa password admin bawaan. Bila kosong, dipakai nilai `ADMIN_PASSWORD` di `api/_lib/store.js` (lihat **Password admin** di bawah). Tidak perlu diisi untuk pemakaian normal |
 | `ADMIN_PASSWORD_LOCK` | tidak | set `1` untuk mematikan penyelarasan password admin otomatis (mis. bila password hanya ingin dikelola dari UI) |
+| `PASSWORD_VAULT_KEY` | dianjurkan | kunci (≥16 karakter acak) brankas password yang dapat dilihat admin (`auth_vault`, AES-256-GCM). Bila kosong, kunci acak disimpan di tabel `meta`. Mengganti nilai ini membuat password lama di brankas tidak terbaca (atur ulang dari menu Lihat Password) |
 
 Setelah env diubah, lakukan **Redeploy** (env hanya berlaku untuk deployment baru).
 Cek status: `GET /api/rubela?action=health` → `configured`, `ready`, region database & fungsi.
