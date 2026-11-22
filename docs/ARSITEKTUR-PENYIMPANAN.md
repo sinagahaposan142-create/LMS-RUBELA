@@ -60,13 +60,18 @@ Sudah tersedia di `js/sync.js` (`Sync.legacy`):
 ## Variabel lingkungan dan kebocoran ke klien
 
 Variabel yang dibaca server: `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`, `ADMIN_PASSWORD`,
-`ADMIN_PASSWORD_LOCK`, `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT`.
+`ADMIN_PASSWORD_LOCK`, `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT`, `PASSWORD_VAULT_KEY`.
 
 - Tidak ada yang ditulis ke HTML/JS statis. Proyek ini tidak punya langkah build, jadi tidak
   ada mekanisme `NEXT_PUBLIC_*` yang bisa tidak sengaja membocorkan nilai.
 - Endpoint `health` hanya mengembalikan status, branding, dan tema hari besar.
 - Endpoint `push_key` hanya mengembalikan **kunci publik** VAPID.
 - Kunci AI disimpan sebagai pengaturan rahasia; non-admin menerima nilai tersamar (`catalog.MASK`).
+- Brankas password (`auth_vault`) tidak pernah ikut sinkron. Isinya hanya dibuka lewat aksi `pw_vault` oleh admin
+  yang memasukkan ulang passwordnya (dibatasi 5 percobaan / 10 menit). Password admin tidak disimpan di brankas.
+  Kunci dari env `PASSWORD_VAULT_KEY`; tanpa env, kunci acak ada di tabel `meta` sehingga bocornya database
+  berarti bocornya password non-admin — isi env ini di Vercel.
+- Ulasan sesi (`lms_session_reviews`) dikirim ke tutor & admin tanpa `by`, `createdAt`, dan `updatedAt`.
 - `js/sync-config.js` berisi *publishable key* Supabase yang memang dirancang untuk peramban
   dan hanya dipakai untuk sinyal realtime.
 
@@ -119,6 +124,23 @@ Blob sekarang belum sebanding dengan tambahan kerumitan dan risiko kebocoran ber
 menyimpan video/berkas besar. Langkahnya: tambahkan Blob store di Vercel, buat endpoint
 unggah bertanda tangan yang memakai `blobPolicy` yang sama, lalu simpan URL/pathname blob
 di record alih-alih kunci `qris:`/`proof:`.
+
+### Bagaimana dengan Google Drive? (dianalisis ronde 20)
+
+Tautan folder Google Drive saja tidak cukup untuk mengunggah: menulis ke Drive butuh Google Drive API
+dengan izin (OAuth). Pilihan yang ada:
+
+| Cara | Catatan |
+|---|---|
+| Akun layanan (*service account*) + Drive API dari Vercel | Akun layanan tidak punya kuota penyimpanan dan tidak dapat memiliki berkas; hanya bisa mengunggah ke **Shared Drive** (Google Workspace) atau atas nama pengguna lewat OAuth ([dokumentasi Google](https://developers.google.com/workspace/drive/api/guides/about-shareddrives)). Gmail biasa tidak punya Shared Drive. |
+| OAuth akun Google pemilik (token penyegar disimpan di env Vercel) | Bisa ke Drive pribadi 15 GB. Server harus menjadi perantara agar aturan akses (`blobPolicy`) tetap berlaku; berkas pribadi (bukti transfer, Mesin Waktu) tidak boleh dibuat publik. Kuota API & batas unggah perlu ditangani. |
+| Google Apps Script sebagai penerima unggahan | Paling mudah dipasang, tetapi kuota eksekusi dan ukuran permintaan Apps Script kecil, dan URL-nya harus dilindungi rahasia bersama dari server. |
+
+**Saran:** bila Turso mulai penuh, pakai penyimpanan objek yang memang untuk aplikasi, misalnya
+**Cloudflare R2** (gratis 10 GB/bulan, tanpa biaya keluar data; [harga R2](https://developers.cloudflare.com/r2/pricing))
+atau Vercel Blob. Keduanya cocok dengan pola sekarang: server memeriksa `blobPolicy`, lalu membuat
+URL unggah/unduh bertanda tangan berumur pendek. Drive tetap cocok sebagai tempat **cadangan** atau
+untuk tautan materi yang dibagikan manual (kolom "Tautan pendukung" di Materi sudah menerima link Drive).
 
 ## Risiko yang tersisa
 

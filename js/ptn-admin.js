@@ -5,7 +5,8 @@
  * skor per subtest, daya tampung, dan peminat. Data inilah yang dipakai
  * Kalkulator UTBK. Impor/ekspor Excel (.xlsx) atau CSV dengan kolom
  * PTN.COLUMNS; impor menampilkan pratinjau dulu sebelum disimpan.
- * Tidak ada data bawaan: semua angka diisi admin dari sumber yang ia pilih.
+ * Daftar kampus PTN Indonesia (js/ptn-data.js) dapat ditambahkan sekali klik;
+ * angka jurusan (skor, daya tampung) tetap diisi admin dari sumber yang ia pilih.
  * =======================================================================*/
 (function (global) {
   'use strict';
@@ -45,6 +46,14 @@
         <div><dt>Fakultas</dt><dd>${fs.length}</dd></div>
         <div><dt>Jurusan</dt><dd>${ms.length}</dd></div>
       </dl>
+      ${(() => {
+        const st = PTN.catalogStatus();
+        if (!st.missing && !st.fillable) return '';
+        return `<div class="pa-catalog" role="region" aria-label="Data PTN Indonesia">
+          <div><strong>Data PTN Indonesia: ${st.total} kampus negeri</strong>
+            <span>Universitas, institut, politeknik negeri, dan UIN. ${st.missing ? `${st.missing} belum ada di daftar Anda` : ''}${st.missing && st.fillable ? ', ' : ''}${st.fillable ? `${st.fillable} kampus dapat dilengkapi lokasinya` : ''}. Isian Anda tidak ditimpa; status kampus dapat berubah, jadi sunting bila perlu.</span></div>
+          <button type="button" class="btn btn-primary btn-sm" id="paInstall">${st.missing ? `Tambahkan ${st.missing} kampus` : 'Lengkapi data kampus'}</button></div>`;
+      })()}
       <div class="pa-tabs" role="tablist" aria-label="Jenis data">
         <button type="button" role="tab" aria-selected="${ui.tab === 'majors'}" data-tab="majors">Jurusan</button>
         <button type="button" role="tab" aria-selected="${ui.tab === 'campuses'}" data-tab="campuses">Kampus &amp; fakultas</button>
@@ -53,6 +62,15 @@
     const reload = () => render(container, user);
     container.querySelectorAll('[data-tab]').forEach(b => b.addEventListener('click', () => { ui.tab = b.dataset.tab; reload(); }));
     container.querySelector('#paExport').addEventListener('click', () => exportData());
+    const inst = container.querySelector('#paInstall');
+    if (inst) inst.addEventListener('click', () => {
+      try {
+        const r = PTN.installCatalog(user);
+        UI.toast(`${r.added} kampus ditambahkan${r.filled ? `, ${r.filled} kampus dilengkapi` : ''}.`, 'success');
+        ui.tab = 'campuses';
+        reload();
+      } catch (err) { UI.toast(err.message, 'error'); }
+    });
     container.querySelector('#paTemplate').addEventListener('click', () => downloadCsv([PTN.COLUMNS], 'templat_data_ptn.csv'));
     container.querySelector('#paFile').addEventListener('change', async (e) => {
       const f = e.target.files && e.target.files[0];
@@ -114,7 +132,7 @@
         box.querySelectorAll('[data-edit]').forEach(b => b.addEventListener('click', () => openMajorForm(user, PTN.major(b.dataset.edit), reload)));
         box.querySelectorAll('[data-del]').forEach(b => b.addEventListener('click', () => {
           const m = PTN.major(b.dataset.del);
-          if (!m || !UI.confirmDialog(`Hapus jurusan "${PTN.majorLabel(m)}"? Jurusan ini juga keluar dari pilihan tersimpan siswa.`)) return;
+          if (!m || !UI.confirmDialog(`Hapus jurusan "${PTN.majorLabel(m)}"? Jurusan ini juga keluar dari pilihan tersimpan mentee.`)) return;
           PTN.deleteMajor(m.id, user);
           UI.toast('Jurusan dihapus.', 'success');
           reload();
@@ -128,9 +146,27 @@
     const cs = PTN.campuses();
     body.innerHTML = `<div class="pa-bar"><h3>Kampus &amp; fakultas</h3>
         <button type="button" class="btn btn-primary btn-sm" id="paAddCampus">${ICON.plus} Tambah kampus</button></div>
-      ${cs.length ? `<ul class="pa-campus-list">${cs.map(c => {
+      ${cs.length ? '<div id="paCampusList"></div>' : '<div class="tl-empty"><strong>Belum ada kampus</strong><span>Tambahkan data PTN Indonesia di atas, tambahkan kampus satu per satu, atau impor berkas Excel/CSV sesuai templat.</span></div>'}`;
+    body.querySelector('#paAddCampus').addEventListener('click', () => openCampusForm(user, null, reload));
+    if (!cs.length) return;
+    const provinces = [...new Set(cs.map(c => c.province).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'id'));
+    const facNames = new Map(), majorN = new Map();
+    PTN.faculties().forEach(f => facNames.set(f.campusId, (facNames.get(f.campusId) || '') + ' ' + f.name));
+    PTN.majors().forEach(m => majorN.set(m.campusId, (majorN.get(m.campusId) || 0) + 1));
+    DataSearch.mount({
+      container: body.querySelector('#paCampusList'), items: cs, stateKey: 'admin-ptn-campuses',
+      placeholder: 'Cari kampus, singkatan, kota, atau fakultas…',
+      fields: c => [c.name, c.short, c.city, c.province, c.type, facNames.get(c.id) || ''],
+      filters: [
+        { key: 'prov', label: 'Semua provinsi', get: c => c.province || '', options: provinces.map(x => ({ value: x, label: x })) },
+        { key: 'type', label: 'Semua jenis', get: c => c.type || '', options: PTN.CAMPUS_TYPES.map(t => ({ value: t, label: t })) }
+      ],
+      sorts: [{ key: 'name', label: 'Nama A–Z', cmp: (a, b) => a.name.localeCompare(b.name, 'id') },
+        { key: 'majors', label: 'Jurusan terbanyak', cmp: (a, b) => (majorN.get(b.id) || 0) - (majorN.get(a.id) || 0) }],
+      pageSize: 20, empty: 'Tidak ada kampus yang cocok.',
+      render: (rows) => `<ul class="pa-campus-list">${rows.map(c => {
         const fs = PTN.faculties(c.id);
-        const nm = PTN.majors({ campusId: c.id }).length;
+        const nm = majorN.get(c.id) || 0;
         return `<li class="pa-campus">
           <div class="pa-c-head"><div><strong>${esc(c.name)}</strong>${c.short ? ` <span class="muted">(${esc(c.short)})</span>` : ''}
               <div class="muted small">${esc([c.type, c.city, c.province].filter(Boolean).join(' · ') || 'Lokasi belum diisi')} · ${nm} jurusan</div></div>
@@ -143,8 +179,10 @@
             <form class="pa-fac-add" data-fadd="${esc(c.id)}"><label class="sr-only" for="paF_${esc(c.id)}">Fakultas baru untuk ${esc(c.name)}</label>
               <input id="paF_${esc(c.id)}" maxlength="120" placeholder="Tambah fakultas…" /><button type="submit" class="btn btn-sm btn-secondary">Tambah</button></form></div>
         </li>`;
-      }).join('')}</ul>` : '<div class="tl-empty"><strong>Belum ada kampus</strong><span>Tambahkan kampus pertama, atau impor berkas Excel/CSV sesuai templat.</span></div>'}`;
-    body.querySelector('#paAddCampus').addEventListener('click', () => openCampusForm(user, null, reload));
+      }).join('')}</ul>`,
+      onPaint: (box) => bindCampusRows(box)
+    });
+    function bindCampusRows(body) {
     body.querySelectorAll('[data-cedit]').forEach(b => b.addEventListener('click', () => openCampusForm(user, PTN.campus(b.dataset.cedit), reload)));
     body.querySelectorAll('[data-cdel]').forEach(b => b.addEventListener('click', () => {
       const c = PTN.campus(b.dataset.cdel);
@@ -176,6 +214,7 @@
       PTN.deleteFaculty(f.id, user);
       reload();
     }));
+    }
   }
 
   function openCampusForm(user, c, onDone) {
@@ -232,9 +271,9 @@
             <div class="form-group"><label for="pmAvg">Rata-rata skor</label><input id="pmAvg" name="avgScore" inputmode="decimal" value="${v(e.avgScore)}" placeholder="mis. 650,5" /></div>
             <div class="form-group"><label for="pmMin">Skor minimum</label><input id="pmMin" name="minScore" inputmode="decimal" value="${v(e.minScore)}" placeholder="mis. 610" /></div>
           </div>
-          <div class="pa-sub-grid">${(DB.SUBTESTS || []).map(s => `<div class="form-group"><label for="pmS_${s.code}">${esc(s.code)}</label>
+          <div class="pa-sub-grid">${(DB.BASE_SUBTESTS || []).map(s => `<div class="form-group"><label for="pmS_${s.code}">${esc(s.code)}</label>
             <input id="pmS_${s.code}" data-sub="${s.code}" inputmode="decimal" value="${v((e.subtests || {})[s.code])}" title="${esc(s.name)}" /></div>`).join('')}</div>
-          <p class="muted small">Rata-rata per subtest opsional. Bila diisi, siswa melihat selisih skornya per subtest.</p>
+          <p class="muted small">Rata-rata per subtest opsional. Bila diisi, mentee melihat selisih skornya per subtest.</p>
         </fieldset>
         <div class="form-row">
           <div class="form-group"><label for="pmCap">Daya tampung</label><input id="pmCap" name="capacity" inputmode="numeric" value="${v(e.capacity)}" /></div>

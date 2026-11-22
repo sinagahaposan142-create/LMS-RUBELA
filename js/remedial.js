@@ -206,10 +206,11 @@
     return saved;
   }
 
-  function deleteRound(round, user) {
+  /** Admin menghapus langsung; tutor mengajukan ke admin. done() dipanggil setelah terhapus/diajukan. */
+  function deleteRound(round, user, opts) {
     const parent = parentOf(round);
     if (!parent || !canManage(user, parent)) throw new Error('Anda tidak berhak menghapus remedial ini.');
-    DB.deleteCbt(round.id);
+    DeleteRequests.remove(user, 'cbt', round.id, opts);
   }
 
   function notify(round, parent, ids, rescheduled) {
@@ -252,7 +253,7 @@
     if (!t) return;
     t.addEventListener('change', () => {
       const on = t.checked;
-      if (!on && !UI.confirmDialog('Matikan sistem remedial? Ujian remedial yang belum dikerjakan tidak akan dapat dibuka siswa sampai sistem diaktifkan kembali. Hasil yang sudah ada tetap tersimpan.')) {
+      if (!on && !UI.confirmDialog('Matikan sistem remedial? Ujian remedial yang belum dikerjakan tidak akan dapat dibuka mentee sampai sistem diaktifkan kembali. Hasil yang sudah ada tetap tersimpan.')) {
         t.checked = true;
         return;
       }
@@ -402,7 +403,7 @@
         ${rounds.length ? `<section class="rm-sec"><h4 class="rm-h">Putaran remedial</h4>
           <ul class="rm-rounds">${rounds.map(r => `<li class="rm-round ${r.id === editRound ? 'is-on' : ''}">${roundInnerHtml(r)}
             <span class="rm-round-act"><button type="button" class="btn btn-sm btn-secondary" data-rm-edit="${esc(r.id)}">Ubah</button>
-            <button type="button" class="btn btn-sm btn-danger" data-rm-del="${esc(r.id)}">Hapus</button></span></li>`).join('')}</ul>
+            ${DeleteRequests.mark(user, 'cbt', r.id) || `<button type="button" class="btn btn-sm btn-danger" data-rm-del="${esc(r.id)}">${DeleteRequests.verb(user)}</button>`}</span></li>`).join('')}</ul>
           ${round ? '<button type="button" class="btn btn-sm btn-secondary" data-rm-newround>＋ Putaran baru</button>' : ''}</section>` : ''}
 
         <section class="rm-sec">
@@ -494,9 +495,15 @@
       host.querySelectorAll('[data-rm-del]').forEach(b => b.addEventListener('click', () => {
         const r = DB.getCbt(b.dataset.rmDel);
         const n = DB.getCbtAttemptsByCbt(r.id).length;
-        if (!UI.confirmDialog(`Hapus remedial ${r.remedialRound}?${n ? ` ${n} hasil pengerjaan ikut terhapus dan nilai akhir dihitung ulang.` : ''}`)) return;
-        try { deleteRound(r, user); if (editRound === r.id) editRound = null; selected = null; UI.toast('Remedial dihapus.', 'success'); paint(); }
-        catch (err) { UI.toast(err.message, 'error'); }
+        try {
+          deleteRound(r, user, {
+            confirm: `Hapus remedial ${r.remedialRound}?${n ? ` ${n} hasil pengerjaan ikut terhapus dan nilai akhir dihitung ulang.` : ''}`,
+            done: () => {
+              if (user.role === 'admin') { if (editRound === r.id) editRound = null; selected = null; UI.toast('Remedial dihapus.', 'success'); }
+              paint();
+            }
+          });
+        } catch (err) { UI.toast(err.message, 'error'); }
       }));
       host.querySelector('[data-rm-close]').addEventListener('click', () => UI.modal.close());
       host.querySelector('[data-rm-save]').addEventListener('click', () => {

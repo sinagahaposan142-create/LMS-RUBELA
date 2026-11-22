@@ -77,10 +77,21 @@
   let player = null;
 
   function prefKey(u) { return 'lms_music_pref:' + u.id; }
+  const VIEWS = ['full', 'mini', 'hidden'];
+  /** Preferensi per perangkat: volume, bisu, jeda, suasana, tampilan (penuh/mini/tersembunyi), posisi seret. */
   function loadPref(u) {
     const st = DB.getSettings();
-    try { return Object.assign({ volume: Number(st.musicDefaultVolume) || 35, muted: false, paused: false, mood: '', collapsed: false }, JSON.parse(localStorage.getItem(prefKey(u)) || '{}')); }
-    catch (e) { return { volume: 35, muted: false, paused: false, mood: '', collapsed: false }; }
+    const base = { volume: Number(st.musicDefaultVolume) || 35, muted: false, paused: false, mood: '', view: 'full', lastView: 'full', pos: null };
+    let saved = {};
+    try { saved = JSON.parse(localStorage.getItem(prefKey(u)) || '{}') || {}; } catch (e) { saved = {}; }
+    const out = Object.assign(base, saved);
+    if (!saved.view && saved.collapsed) out.view = 'mini';          // data lama: "ciutkan"
+    delete out.collapsed;
+    if (!VIEWS.includes(out.view)) out.view = 'full';
+    if (!['full', 'mini'].includes(out.lastView)) out.lastView = 'full';
+    const pos = out.pos;
+    out.pos = pos && Number.isFinite(pos.x) && Number.isFinite(pos.y) ? { x: Math.min(1, Math.max(0, pos.x)), y: Math.min(1, Math.max(0, pos.y)) } : null;
+    return out;
   }
 
   function available(user) {
@@ -109,14 +120,17 @@
     const audio = new Audio();
     audio.preload = 'auto';
     const el = document.createElement('div');
-    el.className = 'mp' + (pref.collapsed ? ' is-collapsed' : '');
+    el.className = 'mp';
     el.setAttribute('role', 'region');
     el.setAttribute('aria-label', 'Pemutar musik latar');
     document.body.appendChild(el);
     document.body.classList.add('has-mp');
-    player = { user, pref, audio, el, list: [], idx: 0, url: '', suspended: false, wasPlaying: false, blocked: false, saveT: null, observer: null };
+    player = { user, pref, audio, el, tb: null, tbPop: null, list: [], idx: 0, url: '', suspended: false, wasPlaying: false, blocked: false, saveT: null, observer: null };
     player.list = playlistFor(pref);
     if (!player.list.length) { el.remove(); document.body.classList.remove('has-mp'); player = null; return; }
+    mountTopbar();
+    global.addEventListener('resize', onResize);
+    document.addEventListener('pointerdown', onOutside, true);
 
     // Lanjutkan posisi dari sesi yang sama (reload halaman).
     let resume = null;
@@ -200,69 +214,220 @@
     try { sessionStorage.setItem('lms_music_pos', JSON.stringify({ u: player.user.id, id: player.list[player.idx].id, t: player.audio.currentTime || 0 })); } catch (e) { /* noop */ }
   }
 
+  /* ---------- tampilan ---------- */
+  function setView(view) {
+    if (!player || !VIEWS.includes(view)) return;
+    const patch = { view };
+    if (view !== 'hidden') patch.lastView = view;
+    setPref(patch);
+    paint();
+    if (view === 'hidden' && !player.pref.toldHidden) {
+      setPref({ toldHidden: true });
+      if (global.UI && UI.toast) UI.toast('Pemutar disembunyikan. Musik tetap berjalan — buka lagi lewat tombol ♪ di atas.', 'info');
+    }
+  }
+  /** Posisi seret disimpan sebagai pecahan layar sehingga tetap masuk akal saat ukuran jendela berubah. */
+  function applyPos() {
+    const p = player;
+    if (!p) return;
+    const el = p.el;
+    if (!p.pref.pos || p.pref.view === 'hidden') { el.classList.remove('is-placed'); el.style.left = el.style.top = ''; return; }
+    el.classList.add('is-placed');
+    const w = el.offsetWidth || 60, h = el.offsetHeight || 60;
+    const maxX = Math.max(8, global.innerWidth - w - 8), maxY = Math.max(8, global.innerHeight - h - 8);
+    el.style.left = Math.round(Math.min(maxX, Math.max(8, p.pref.pos.x * global.innerWidth))) + 'px';
+    el.style.top = Math.round(Math.min(maxY, Math.max(8, p.pref.pos.y * global.innerHeight))) + 'px';
+    el.classList.toggle('pop-below', el.getBoundingClientRect().top < 340);
+  }
+  function onResize() { applyPos(); }
+  function savePlace(left, top) { setPref({ pos: { x: left / global.innerWidth, y: top / global.innerHeight } }); applyPos(); }
+  function resetPlace() { setPref({ pos: null }); applyPos(); }
+  /** Seret dengan mouse/sentuh dari pegangan (atau seluruh pil mini). Ketukan tanpa geser tetap berfungsi sebagai klik. */
+  function bindDrag(handle) {
+    const el = player.el;
+    handle.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      const r = el.getBoundingClientRect();
+      const d = { sx: e.clientX, sy: e.clientY, ox: r.left, oy: r.top, moved: false, id: e.pointerId };
+      const move = (ev) => {
+        if (ev.pointerId !== d.id) return;
+        const dx = ev.clientX - d.sx, dy = ev.clientY - d.sy;
+        if (!d.moved && Math.hypot(dx, dy) < 6) return;
+        if (!d.moved) { d.moved = true; el.classList.add('is-dragging', 'is-placed'); }
+        const w = el.offsetWidth, h = el.offsetHeight;
+        el.style.left = Math.min(global.innerWidth - w - 8, Math.max(8, d.ox + dx)) + 'px';
+        el.style.top = Math.min(global.innerHeight - h - 8, Math.max(8, d.oy + dy)) + 'px';
+      };
+      // Didengar di window: gerakan cepat yang langsung keluar dari pegangan kecil tetap terbaca.
+      const up = (ev) => {
+        if (ev && ev.pointerId !== d.id) return;
+        global.removeEventListener('pointermove', move);
+        global.removeEventListener('pointerup', up);
+        global.removeEventListener('pointercancel', up);
+        if (!d.moved) return;
+        el.classList.remove('is-dragging');
+        handle.dataset.dragged = '1';
+        setTimeout(() => { delete handle.dataset.dragged; }, 0);
+        savePlace(parseFloat(el.style.left), parseFloat(el.style.top));
+      };
+      global.addEventListener('pointermove', move);
+      global.addEventListener('pointerup', up);
+      global.addEventListener('pointercancel', up);
+    });
+    // Papan ketik: panah memindahkan 24 px, Home mengembalikan ke posisi bawaan.
+    handle.addEventListener('keydown', (e) => {
+      const step = e.shiftKey ? 72 : 24;
+      const k = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] }[e.key];
+      if (e.key === 'Home') { e.preventDefault(); resetPlace(); return; }
+      if (!k) return;
+      e.preventDefault();
+      const r = el.getBoundingClientRect();
+      savePlace(Math.min(global.innerWidth - r.width - 8, Math.max(8, r.left + k[0])), Math.min(global.innerHeight - r.height - 8, Math.max(8, r.top + k[1])));
+    });
+  }
+
+  const IC = {
+    grip: '<svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true"><circle cx="9" cy="6" r="1.6"/><circle cx="15" cy="6" r="1.6"/><circle cx="9" cy="12" r="1.6"/><circle cx="15" cy="12" r="1.6"/><circle cx="9" cy="18" r="1.6"/><circle cx="15" cy="18" r="1.6"/></svg>',
+    mini: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6 15l6-6 6 6"/></svg>',
+    full: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>',
+    hide: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>',
+    note: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18V5l11-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="16" r="3"/></svg>'
+  };
+
   function paint() {
     const p = player;
     if (!p) return;
     const t = p.list[p.idx] || {};
     const playing = !p.audio.paused;
-    p.el.className = 'mp' + (p.pref.collapsed ? ' is-collapsed' : '') + (playing ? ' is-playing' : '') + (p.blocked ? ' is-blocked' : '') + (p.suspended ? ' is-suspended' : '');
-    p.el.innerHTML = `
-      <button type="button" class="mp-cover" data-mp="collapse" aria-label="${p.pref.collapsed ? 'Perluas pemutar' : 'Ciutkan pemutar'}" title="${p.pref.collapsed ? 'Perluas' : 'Ciutkan'}">
-        ${t.cover ? `<img src="${esc(t.cover)}" alt="" />` : '<span>♪</span>'}<i class="mp-eq" aria-hidden="true"><b></b><b></b><b></b></i></button>
-      <div class="mp-body">
-        <div class="mp-meta"><strong title="${esc(t.title || '')}">${esc(t.title || 'Musik latar')}</strong><span>${esc(t.artist || '')}${p.suspended ? ' • dijeda saat ujian' : ''}</span></div>
-        <div class="mp-prog"><span class="mp-time" data-mp-cur>${fmtTime(p.audio.currentTime)}</span>
-          <input type="range" class="mp-seek" min="0" max="1000" value="${p.audio.duration ? Math.round(p.audio.currentTime / p.audio.duration * 1000) : 0}" aria-label="Posisi lagu" data-mp-seek />
-          <span class="mp-time" data-mp-dur>${fmtTime(p.audio.duration || t.duration)}</span></div>
-      </div>
-      <div class="mp-ctrl">
-        <button type="button" class="mp-btn" data-mp="prev" aria-label="Lagu sebelumnya" title="Sebelumnya" ${p.list.length < 2 ? 'disabled' : ''}>⏮</button>
-        <button type="button" class="mp-btn mp-play" data-mp="play" aria-label="${playing ? 'Jeda' : 'Putar'}" title="${playing ? 'Jeda' : 'Putar'}" ${p.suspended ? 'disabled' : ''}>${playing ? '⏸' : '▶'}</button>
-        <button type="button" class="mp-btn" data-mp="next" aria-label="Lagu berikutnya" title="Berikutnya" ${p.list.length < 2 ? 'disabled' : ''}>⏭</button>
-        <button type="button" class="mp-btn" data-mp="mute" aria-label="${p.audio.muted ? 'Bunyikan' : 'Bisukan'}" title="${p.audio.muted ? 'Bunyikan' : 'Bisukan'}">${p.audio.muted || p.pref.volume === 0 ? '🔇' : '🔊'}</button>
-        <input type="range" class="mp-vol" min="0" max="100" value="${p.pref.volume}" aria-label="Volume" data-mp-vol />
-        <button type="button" class="mp-btn" data-mp="settings" aria-label="Preferensi musik" title="Preferensi">⚙</button>
-      </div>
-      ${p.blocked && !playing ? '<button type="button" class="mp-prompt" data-mp="play">▶ Putar musik latar</button>' : ''}
-      <div class="mp-pop hidden" data-mp-pop>
-        <label>Suasana<select class="input" data-mp-mood><option value="">Semua playlist</option>${DB.MUSIC_MOODS.map(m => `<option value="${m.key}" ${p.pref.mood === m.key ? 'selected' : ''}>${m.icon} ${m.label}</option>`).join('')}</select></label>
-        <ol class="mp-list">${p.list.map((x, i) => `<li><button type="button" data-mp-track="${i}" class="${i === p.idx ? 'is-on' : ''}">${esc(x.title)} <span>${esc(x.artist)}</span></button></li>`).join('')}</ol>
-        <p class="muted small">Preferensi (volume, bisu, jeda) tersimpan di perangkat ini.</p>
-      </div>`;
+    const view = p.pref.view;
+    p.el.className = 'mp is-' + view + (playing ? ' is-playing' : '') + (p.blocked ? ' is-blocked' : '') + (p.suspended ? ' is-suspended' : '') + (p.pref.pos && view !== 'hidden' ? ' is-placed' : '');
+    p.el.hidden = view === 'hidden';
+    const cover = `${t.cover ? `<img src="${esc(t.cover)}" alt="" />` : '<span>♪</span>'}<i class="mp-eq" aria-hidden="true"><b></b><b></b><b></b></i>`;
+    const playBtn = `<button type="button" class="mp-btn mp-play" data-mp="play" aria-label="${playing ? 'Jeda' : 'Putar'}" title="${playing ? 'Jeda' : 'Putar'}" ${p.suspended ? 'disabled' : ''}>${playing ? '⏸' : '▶'}</button>`;
+    if (view === 'mini') {
+      p.el.innerHTML = `
+        <button type="button" class="mp-cover mp-grip-mini" data-mp-grip aria-label="Geser pemutar mini (panah untuk memindah, Home untuk posisi awal)" title="Seret untuk memindah • ketuk untuk memperluas">${cover}</button>
+        ${playBtn}
+        <button type="button" class="mp-btn mp-x" data-mp="full" aria-label="Perluas pemutar" title="Perluas">${IC.mini}</button>
+        ${p.blocked && !playing ? '<button type="button" class="mp-prompt" data-mp="play">▶ Putar musik</button>' : ''}`;
+    } else {
+      p.el.innerHTML = `
+        <button type="button" class="mp-grip" data-mp-grip aria-label="Geser pemutar (panah untuk memindah, Home untuk posisi awal)" title="Seret untuk memindah">${IC.grip}</button>
+        <span class="mp-cover" aria-hidden="true">${cover}</span>
+        <div class="mp-body">
+          <div class="mp-meta"><strong title="${esc(t.title || '')}">${esc(t.title || 'Musik latar')}</strong><span>${esc(t.artist || '')}${p.suspended ? ' • dijeda saat ujian' : ''}</span></div>
+          <div class="mp-prog"><span class="mp-time" data-mp-cur>${fmtTime(p.audio.currentTime)}</span>
+            <input type="range" class="mp-seek" min="0" max="1000" value="${p.audio.duration ? Math.round(p.audio.currentTime / p.audio.duration * 1000) : 0}" aria-label="Posisi lagu" data-mp-seek />
+            <span class="mp-time" data-mp-dur>${fmtTime(p.audio.duration || t.duration)}</span></div>
+        </div>
+        <div class="mp-ctrl">
+          <button type="button" class="mp-btn" data-mp="prev" aria-label="Lagu sebelumnya" title="Sebelumnya" ${p.list.length < 2 ? 'disabled' : ''}>⏮</button>
+          ${playBtn}
+          <button type="button" class="mp-btn" data-mp="next" aria-label="Lagu berikutnya" title="Berikutnya" ${p.list.length < 2 ? 'disabled' : ''}>⏭</button>
+          <button type="button" class="mp-btn mp-hide-sm" data-mp="mute" aria-label="${p.audio.muted ? 'Bunyikan' : 'Bisukan'}" title="${p.audio.muted ? 'Bunyikan' : 'Bisukan'}">${p.audio.muted || p.pref.volume === 0 ? '🔇' : '🔊'}</button>
+          <input type="range" class="mp-vol" min="0" max="100" value="${p.pref.volume}" aria-label="Volume" data-mp-vol />
+          <button type="button" class="mp-btn" data-mp="settings" aria-label="Daftar lagu & preferensi" aria-expanded="false" title="Daftar lagu">☰</button>
+          <span class="mp-sep" aria-hidden="true"></span>
+          <button type="button" class="mp-btn mp-x" data-mp="mini" aria-label="Kecilkan pemutar" title="Kecilkan">${IC.full}</button>
+          <button type="button" class="mp-btn mp-x" data-mp="hidden" aria-label="Sembunyikan pemutar (musik tetap berjalan)" title="Sembunyikan — musik tetap berjalan">${IC.hide}</button>
+        </div>
+        ${p.blocked && !playing ? '<button type="button" class="mp-prompt" data-mp="play">▶ Putar musik latar</button>' : ''}
+        <div class="mp-pop hidden" data-mp-pop>
+          <label>Suasana<select class="input" data-mp-mood><option value="">Semua playlist</option>${DB.MUSIC_MOODS.map(m => `<option value="${m.key}" ${p.pref.mood === m.key ? 'selected' : ''}>${m.icon} ${m.label}</option>`).join('')}</select></label>
+          <ol class="mp-list">${p.list.map((x, i) => `<li><button type="button" data-mp-track="${i}" class="${i === p.idx ? 'is-on' : ''}">${esc(x.title)} <span>${esc(x.artist)}</span></button></li>`).join('')}</ol>
+          ${p.pref.pos ? '<button type="button" class="btn btn-ghost btn-sm" data-mp="reset-pos">↺ Kembalikan posisi pemutar</button>' : ''}
+          <p class="muted small">Tampilan, posisi, volume, dan jeda tersimpan di perangkat ini.</p>
+        </div>`;
+    }
     p.el.querySelectorAll('[data-mp]').forEach(b => b.addEventListener('click', (e) => {
       e.stopPropagation();
-      const k = b.dataset.mp;
-      if (k === 'play') toggle();
-      else if (k === 'prev') next(-1);
-      else if (k === 'next') next(1);
-      else if (k === 'mute') { p.audio.muted = !p.audio.muted; setPref({ muted: p.audio.muted }); paint(); }
-      else if (k === 'collapse') { setPref({ collapsed: !p.pref.collapsed }); paint(); }
-      else if (k === 'settings') p.el.querySelector('[data-mp-pop]').classList.toggle('hidden');
+      act(b.dataset.mp, b);
     }));
+    const grip = p.el.querySelector('[data-mp-grip]');
+    if (grip) {
+      bindDrag(grip);
+      if (view === 'mini') grip.addEventListener('click', () => { if (!grip.dataset.dragged) setView('full'); });
+    }
     const vol = p.el.querySelector('[data-mp-vol]');
-    vol.addEventListener('input', () => {
-      const v = Number(vol.value);
-      p.audio.volume = v / 100;
-      if (v > 0 && p.audio.muted) p.audio.muted = false;
-      setPref({ volume: v, muted: p.audio.muted });
-      const mute = p.el.querySelector('[data-mp=mute]');
-      if (mute) mute.textContent = p.audio.muted || v === 0 ? '🔇' : '🔊';
-    });
+    if (vol) vol.addEventListener('input', () => { const v = Number(vol.value); p.audio.volume = v / 100; if (v > 0 && p.audio.muted) p.audio.muted = false; setPref({ volume: v, muted: p.audio.muted }); const mute = p.el.querySelector('[data-mp=mute]'); if (mute) mute.textContent = p.audio.muted || v === 0 ? '🔇' : '🔊'; });
     const seek = p.el.querySelector('[data-mp-seek]');
-    seek.addEventListener('input', () => { if (p.audio.duration) p.audio.currentTime = Number(seek.value) / 1000 * p.audio.duration; });
+    if (seek) seek.addEventListener('input', () => { if (p.audio.duration) p.audio.currentTime = Number(seek.value) / 1000 * p.audio.duration; });
     const mood = p.el.querySelector('[data-mp-mood]');
-    mood.addEventListener('change', async () => {
-      setPref({ mood: mood.value });
-      const playing2 = !p.audio.paused;
-      p.list = playlistFor(p.pref);
-      if (!p.list.length) return;
-      await load(0, 0);
-      if (playing2) tryPlay();
-    });
-    p.el.querySelectorAll('[data-mp-track]').forEach(b => b.addEventListener('click', async () => {
-      await load(Number(b.dataset.mpTrack), 0); setPref({ paused: false }); tryPlay();
-    }));
+    if (mood) mood.addEventListener('change', async () => { setPref({ mood: mood.value }); const playing2 = !p.audio.paused; p.list = playlistFor(p.pref); if (!p.list.length) return; await load(0, 0); if (playing2) tryPlay(); });
+    p.el.querySelectorAll('[data-mp-track]').forEach(b => b.addEventListener('click', async () => { await load(Number(b.dataset.mpTrack), 0); setPref({ paused: false }); tryPlay(); }));
+    applyPos();
+    document.body.classList.toggle('mp-docked', view === 'full' && !p.pref.pos);
+    paintTopbar();
   }
+  function act(k, btn) {
+    const p = player;
+    if (!p) return;
+    if (k === 'play') toggle();
+    else if (k === 'prev') next(-1);
+    else if (k === 'next') next(1);
+    else if (k === 'mute') { p.audio.muted = !p.audio.muted; setPref({ muted: p.audio.muted }); paint(); }
+    else if (VIEWS.includes(k)) setView(k);
+    else if (k === 'reset-pos') resetPlace();
+    else if (k === 'settings') {
+      const pop = p.el.querySelector('[data-mp-pop]');
+      pop.classList.toggle('hidden');
+      if (btn) btn.setAttribute('aria-expanded', String(!pop.classList.contains('hidden')));
+    }
+  }
+  function onOutside(e) {
+    const p = player;
+    if (!p) return;
+    const pop = p.el.querySelector('[data-mp-pop]');
+    if (pop && !pop.classList.contains('hidden') && !p.el.contains(e.target)) pop.classList.add('hidden');
+    if (p.tbPop && !p.tbPop.hidden && !p.tbPop.contains(e.target) && !(p.tb && p.tb.contains(e.target))) { p.tbPop.hidden = true; p.tb.setAttribute('aria-expanded', 'false'); }
+  }
+
+  /* ---------- tombol ♪ di topbar: kendali cepat, juga saat pemutar disembunyikan ---------- */
+  function mountTopbar() {
+    const p = player;
+    const right = document.querySelector('.topbar-right');
+    if (!right) return;
+    const wrap = document.createElement('div');
+    wrap.className = 'mp-tb-wrap';
+    wrap.innerHTML = `<button type="button" class="icon-btn mp-tb" aria-haspopup="dialog" aria-expanded="false" aria-label="Kendali musik latar">${IC.note}<i class="mp-tb-dot" aria-hidden="true"></i></button>
+      <div class="mp-tb-pop" role="dialog" aria-label="Kendali musik latar" hidden></div>`;
+    right.insertBefore(wrap, right.firstChild);
+    p.tb = wrap.querySelector('.mp-tb');
+    p.tbPop = wrap.querySelector('.mp-tb-pop');
+    p.tbWrap = wrap;
+    p.tb.addEventListener('click', (e) => {
+      e.stopPropagation();
+      p.tbPop.hidden = !p.tbPop.hidden;
+      p.tb.setAttribute('aria-expanded', String(!p.tbPop.hidden));
+      if (!p.tbPop.hidden) paintTopbar();
+    });
+  }
+  function paintTopbar() {
+    const p = player;
+    if (!p || !p.tb) return;
+    const t = p.list[p.idx] || {};
+    const playing = !p.audio.paused;
+    p.tb.classList.toggle('is-playing', playing);
+    p.tb.title = playing ? `Sedang diputar: ${t.title || 'musik latar'}` : 'Musik latar (dijeda)';
+    if (p.tbPop.hidden) return;
+    const v = p.pref.view;
+    p.tbPop.innerHTML = `
+      <div class="mp-tb-now"><strong>${esc(t.title || 'Musik latar')}</strong><span>${esc(t.artist || '')}${p.suspended ? ' • dijeda saat ujian' : ''}</span></div>
+      <div class="mp-tb-ctl">
+        <button type="button" class="mp-btn" data-tb="prev" aria-label="Sebelumnya" ${p.list.length < 2 ? 'disabled' : ''}>⏮</button>
+        <button type="button" class="mp-btn mp-play" data-tb="play" aria-label="${playing ? 'Jeda' : 'Putar'}" ${p.suspended ? 'disabled' : ''}>${playing ? '⏸' : '▶'}</button>
+        <button type="button" class="mp-btn" data-tb="next" aria-label="Berikutnya" ${p.list.length < 2 ? 'disabled' : ''}>⏭</button>
+        <button type="button" class="mp-btn" data-tb="mute" aria-label="${p.audio.muted ? 'Bunyikan' : 'Bisukan'}">${p.audio.muted || p.pref.volume === 0 ? '🔇' : '🔊'}</button>
+      </div>
+      <div class="mp-tb-lbl">Tampilan pemutar</div>
+      <div class="mp-tb-seg" role="radiogroup" aria-label="Tampilan pemutar">
+        ${[['full', 'Penuh'], ['mini', 'Mini'], ['hidden', 'Sembunyi']].map(([k, l]) => `<button type="button" role="radio" aria-checked="${v === k}" class="${v === k ? 'is-on' : ''}" data-tb="${k}">${l}</button>`).join('')}
+      </div>
+      <p class="mp-tb-hint">${v === 'hidden' ? 'Pemutar tersembunyi, musik tetap berjalan.' : 'Seret pegangan ⠿ untuk memindah pemutar.'}</p>
+      ${p.pref.pos ? '<button type="button" class="btn btn-ghost btn-sm" data-tb="reset-pos">↺ Kembalikan posisi</button>' : ''}`;
+    p.tbPop.querySelectorAll('[data-tb]').forEach(b => b.addEventListener('click', (e) => { e.stopPropagation(); act(b.dataset.tb); }));
+  }
+
   function paintProgress() {
     const p = player;
     if (!p) return;
@@ -280,7 +445,10 @@
     player.audio.pause();
     if (player.url) URL.revokeObjectURL(player.url);
     player.el.remove();
-    document.body.classList.remove('has-mp');
+    if (player.tbWrap) player.tbWrap.remove();
+    global.removeEventListener('resize', onResize);
+    document.removeEventListener('pointerdown', onOutside, true);
+    document.body.classList.remove('has-mp', 'mp-docked');
     global.removeEventListener('pagehide', savePos);
     player = null;
   }

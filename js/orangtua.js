@@ -6,6 +6,8 @@
  * Satu akun orang tua dapat memantau beberapa anak (user.childIds).
  */
 (function (global) {
+  // Isi lingkaran avatar: avatar almamater / foto / inisial (js/avatars.js).
+  const AV = (u) => (global.Avatars ? Avatars.inner(u) : UI.esc(UI.initials(u && u.name)));
   // Anak yang sedang dilihat (dipertahankan saat berpindah menu)
   let activeChildId = null;
 
@@ -59,7 +61,6 @@
 
     if (global.Effects) Effects.enhance(container);
     if (global.Responsive) Responsive.apply(container);
-    if (global.Shared && Shared.bindMotivation) Shared.bindMotivation(container);
   }
 
   function childSwitcherHtml(children) {
@@ -67,7 +68,7 @@
       const c = children[0];
       return `<div class="child-switch">
         <div class="child-card is-active">
-          <div class="avatar">${UI.initials(c.name)}</div>
+          <div class="avatar">${AV(c)}</div>
           <div>
             <div class="nm">${UI.esc(c.name)}</div>
             <div class="mt">${UI.esc(c.kelas || '-')} • ${UI.esc(c.targetUniv || 'Target belum diisi')}</div>
@@ -78,7 +79,7 @@
     return `<div class="child-switch">
       ${children.map(c => `
         <button type="button" class="child-card ${activeChildId === c.id ? 'is-active' : ''}" data-child="${c.id}">
-          <div class="avatar">${UI.initials(c.name)}</div>
+          <div class="avatar">${AV(c)}</div>
           <div style="text-align:left;">
             <div class="nm">${UI.esc(c.name)}</div>
             <div class="mt">${UI.esc(c.kelas || '-')}</div>
@@ -94,7 +95,7 @@
         <div class="wh-inner">
           <div class="wh-eyebrow">${UI.esc(UI.greeting())}</div>
           <h2>Selamat Datang, <span class="hl">${UI.esc(user.name)}</span></h2>
-          <p class="wh-sub">Akun Anda belum dihubungkan dengan data siswa mana pun.</p>
+          <p class="wh-sub">Akun Anda belum dihubungkan dengan data mentee mana pun.</p>
         </div>
       </section>
       <div class="card">
@@ -111,7 +112,7 @@
     const courses = DB.visibleCoursesForStudent(child.id);
     const payments = DB.getPaymentsByStudent(child.id);
     const unpaid = payments.filter(p => p.status !== 'lunas').reduce((s, p) => s + (p.amount || 0), 0);
-    const late = st.pendingAsg.filter(a => Date.now() > a.dueDate);
+    const late = st.pendingAsg.filter(a => DB.assignmentClosed(a, child.id));
 
     // Indikator sederhana kondisi belajar anak
     const flags = [];
@@ -134,7 +135,7 @@
             Anda memantau perkembangan <strong>${UI.esc(child.name)}</strong>${child.relation ? '' : ''} —
             ${child.targetUniv
               ? `Calon Mahasiswa <strong>${UI.esc(child.targetUniv)}</strong>${child.targetMajor ? ` (${UI.esc(child.targetMajor)})` : ''}.`
-              : 'universitas impian belum diisi.'}
+              : 'universitas impian belum diisi.'}${DB.utbkTarget(child) ? ` Target skor UTBK: <strong>${DB.utbkTarget(child).total}</strong>.` : ''}
           </p>
           <div class="wh-chips">
             <span class="wh-chip">🏅 Level ${st.level} • ${st.points} poin</span>
@@ -168,11 +169,13 @@
       </div>`)}
 
       <div class="stats-grid">
-        <div class="stat-card accent-success"><div class="label">Kehadiran</div><div class="value">${st.attendancePct}%</div><div class="sub">${st.attendanceCounts.hadir} hadir dari ${st.attendanceTotal} sesi</div></div>
+        <div class="stat-card accent-success"><div class="label">Kehadiran</div><div class="value">${st.attendancePct}%</div><div class="sub">${(st.attendanceCounts.hadir || 0) + (st.attendanceCounts.terlambat || 0)} hadir • ${DB.ABSENT_KEYS.reduce((n, k) => n + (st.attendanceCounts[k] || 0), 0)} tidak hadir dari ${st.attendanceTotal} sesi</div></div>
         <div class="stat-card accent-primary"><div class="label">Rata-rata Tugas</div><div class="value">${st.avgAsg ?? '-'}</div><div class="sub">${st.gradedCount} tugas dinilai</div></div>
         <div class="stat-card accent-warning"><div class="label">Rata-rata CBT (200–800)</div><div class="value">${st.avgCbtScaled ?? '-'}</div><div class="sub">${st.cbtDone} ujian selesai</div></div>
         <div class="stat-card accent-danger"><div class="label">Tagihan</div><div class="value">${UI.fmtRp(unpaid)}</div><div class="sub">${unpaid > 0 ? 'belum lunas' : 'semua lunas ✓'}</div></div>
       </div>
+
+      ${global.UtbkTarget ? UtbkTarget.cardHtml(child, { compact: true }) : ''}
 
       <div class="card">
         <div class="card-header">${UI.secHead('📈', 'Ringkasan Capaian', 'Gambaran cepat performa belajar')}</div>
@@ -216,7 +219,7 @@
         ts: s.submittedAt,
         title: s.grade != null ? `Tugas dinilai: ${s.grade}` : 'Mengumpulkan tugas',
         meta: `${a ? a.title : 'Tugas'}${c ? ' • ' + c.title : ''}`,
-        body: s.feedback ? 'Catatan guru: ' + s.feedback : ''
+        body: s.feedback ? 'Catatan tutor: ' + s.feedback : ''
       });
     });
     DB.getCbtAttemptsByStudent(child.id).filter(a => a.submittedAt).forEach(a => {
@@ -232,7 +235,7 @@
       const c = DB.getCourse(a.courseId);
       items.push({
         ts: new Date(a.date + 'T08:00:00').getTime(),
-        title: `Presensi: ${a.status.toUpperCase()}`,
+        title: `Presensi: ${DB.attStatusMeta(a.status).label}${DB.isAbsent(a.status) ? ' (tidak hadir)' : ''}`,
         meta: `${c ? c.title : 'Kelas'} • ${UI.fmtYMD(a.date)}`,
         body: a.note || ''
       });
@@ -278,7 +281,7 @@
         <div class="card-header">${UI.secHead('🏆', 'Nilai Tugas', `${UI.esc(child.name)} • ${subs.length} submission`)}</div>
         ${subs.length === 0 ? emptyState('Belum ada tugas yang dikumpulkan.') : `
         <div class="table-wrap"><table class="table">
-          <thead><tr><th>Tugas</th><th>Kelas</th><th>Dikumpulkan</th><th>Nilai</th><th>Catatan Guru</th></tr></thead>
+          <thead><tr><th>Tugas</th><th>Kelas</th><th>Dikumpulkan</th><th>Nilai</th><th>Catatan Tutor</th></tr></thead>
           <tbody>${subs.map(s => {
             const a = DB.getAssignment(s.assignmentId);
             const c = a ? DB.getCourse(a.courseId) : null;
@@ -330,11 +333,11 @@
   function renderTugas(el, child) {
     // Orang tua melihat tugas yang sama dengan yang terlihat oleh anaknya.
     const all = DB.studentContent('assignment', child.id)
-      .slice().sort((a, b) => a.dueDate - b.dueDate);
+      .slice().sort((a, b) => DB.assignmentDue(a, child.id) - DB.assignmentDue(b, child.id));
     const subs = DB.getSubmissionsByStudent(child.id);
     const byAsg = new Map(subs.map(s => [s.assignmentId, s]));
     const done = all.filter(a => byAsg.has(a.id)).length;
-    const overdue = all.filter(a => !byAsg.has(a.id) && Date.now() > a.dueDate).length;
+    const overdue = all.filter(a => !byAsg.has(a.id) && DB.assignmentClosed(a, child.id)).length;
 
     el.innerHTML = `
       <div class="stats-grid">
@@ -353,7 +356,7 @@
       </div>
     `;
     const stateOf = (a) => { const x = byAsg.get(a.id);
-      return x && x.grade != null ? 'graded' : (x ? 'waiting' : (Date.now() > a.dueDate ? 'late' : 'todo')); };
+      return x && x.grade != null ? 'graded' : (x ? 'waiting' : (DB.assignmentClosed(a, child.id) ? 'late' : 'todo')); };
     DataSearch.mount({
       container: el.querySelector('#ortuAsgSearch'),
       items: all,
@@ -361,12 +364,12 @@
       placeholder: 'Cari judul tugas, deskripsi, atau kelas…',
       fields: a => { const c = DB.getCourse(a.courseId); return [a.title, DataSearch.plain(a.description || ''), c ? DB.courseTitle(c) : '']; },
       filters: [{ key: 'state', label: 'Semua status', get: stateOf, options: [
-        { value: 'todo', label: 'Belum dikerjakan' }, { value: 'late', label: 'Terlambat' },
+        { value: 'todo', label: 'Belum dikerjakan' }, { value: 'late', label: 'Tidak mengumpulkan' },
         { value: 'waiting', label: 'Menunggu penilaian' }, { value: 'graded', label: 'Selesai & dinilai' }] }],
-      dateRange: a => DB.ymdOf(a.dueDate),
+      dateRange: a => DB.ymdOf(DB.assignmentDue(a, child.id)),
       sorts: [
-        { key: 'due', label: 'Deadline terdekat', cmp: (a, b) => a.dueDate - b.dueDate },
-        { key: 'due-desc', label: 'Deadline terjauh', cmp: (a, b) => b.dueDate - a.dueDate }
+        { key: 'due', label: 'Deadline terdekat', cmp: (a, b) => DB.assignmentDue(a, child.id) - DB.assignmentDue(b, child.id) },
+        { key: 'due-desc', label: 'Deadline terjauh', cmp: (a, b) => DB.assignmentDue(b, child.id) - DB.assignmentDue(a, child.id) }
       ],
       pageSize: 15,
       empty: 'Belum ada tugas dari kelas yang diikuti.',
@@ -378,11 +381,12 @@
             let status = '<span class="badge badge-info">Belum Dikerjakan</span>';
             if (x && x.grade != null) status = '<span class="badge badge-success">Selesai & Dinilai</span>';
             else if (x) status = '<span class="badge badge-warning">Menunggu Penilaian</span>';
-            else if (Date.now() > a.dueDate) status = '<span class="badge badge-warning">Terlambat</span>';
+            else if (DB.assignmentClosed(a, child.id)) status = '<span class="badge badge-danger">Tidak mengumpulkan</span>';
+            if (x && DB.submissionTiming(a, x) !== 'ontime') status += ` <span class="badge badge-gray">${DB.submissionTiming(a, x) === 'susulan' ? 'Susulan' : 'Terlambat'}</span>`;
             return `<tr>
               <td><strong>${ctx.highlight(a.title)}</strong><div class="muted small">${UI.esc(DataSearch.plain(a.description || '').slice(0, 140))}</div></td>
               <td>${ctx.highlight(c ? DB.courseTitle(c) : '-')}</td>
-              <td>${UI.fmtDate(a.dueDate)}</td>
+              <td>${UI.fmtDateTime(DB.assignmentDue(a, child.id))}</td>
               <td>${status}</td>
               <td>${x && x.grade != null ? `<strong>${x.grade}</strong>` : '-'}</td>
             </tr>`;
@@ -398,18 +402,19 @@
 
     el.innerHTML = `
       <div class="card">
-        <div class="card-header">${UI.secHead('📚', `Kelas yang Diikuti (${courses.length})`, 'Beserta guru pengajar dan kontaknya')}</div>
+        <div class="card-header">${UI.secHead('📚', `Kelas yang Diikuti (${courses.length})`, 'Beserta tutor pengajar dan kontaknya')}</div>
         ${courses.length === 0 ? emptyState('Belum tergabung ke kelas manapun.') : `
         <div class="course-grid">
           ${courses.map(({ e, c }, i) => {
-            const t = DB.getUser(c.teacherId);
+            const tutors = DB.courseTeachers(c);
             const att = DB.getAttendanceByCourse(c.id).filter(a => a.userId === child.id);
             const pct = DB.attendanceSummary(att).pct;
             return `<div class="course-card">
-              <div class="course-banner ${UI.bannerClass(i)}">${UI.esc((c.title || '?').slice(0, 1).toUpperCase())}</div>
+              <div class="course-banner ${UI.bannerClass(i)}">${UI.esc(DB.courseMark(c))}</div>
               <div class="course-body">
                 <h4>${UI.esc(c.title)}</h4>
-                <div class="meta">${UI.esc(c.category || 'Umum')} • Guru: ${UI.esc(t ? t.name : '-')}</div>
+                <div class="meta">${UI.esc(c.category || 'Umum')} </div>
+                <div class="course-tutors">Tutor: <strong>${UI.esc(DB.courseTutorNames(c) || 'belum ditentukan')}</strong></div>
                 <p>${UI.esc(c.description || '')}</p>
                 <div class="muted small">Bergabung ${UI.fmtDate(e.enrolledAt)}</div>
                 <div class="mt-1">${UI.progressHtml(pct, 'Kehadiran di kelas ini', 'auto')}</div>
@@ -418,7 +423,7 @@
                 <span>${DB.studentContent('material', child.id, c.id).length} materi • ${DB.studentContent('assignment', child.id, c.id).length} tugas</span>
                 <div class="flex-gap">
                   <button class="btn btn-sm btn-primary" data-parent-wb="${c.id}">🖍️ Whiteboard</button>
-                  ${t ? `<button class="btn btn-sm btn-secondary" data-chat-teacher="${t.id}">💭 Hubungi</button>` : ''}
+                  ${tutors.length === 1 ? `<button class="btn btn-sm btn-secondary" data-chat-teacher="${tutors[0].id}">💭 Hubungi</button>` : ''}
                 </div>
               </div>
             </div>`;
@@ -427,20 +432,17 @@
       </div>
 
       <div class="card">
-        <div class="card-header">${UI.secHead('👨‍🏫', 'Guru Pengajar', 'Klik Hubungi untuk membuka menu Chat Guru')}</div>
-        ${courses.length === 0 ? emptyState('Belum ada guru terkait.') : `
+        <div class="card-header">${UI.secHead('👨‍🏫', 'Tutor Pengajar', 'Klik Hubungi untuk membuka menu Chat Tutor')}</div>
+        ${courses.length === 0 ? emptyState('Belum ada tutor terkait.') : `
         <div class="table-wrap"><table class="table">
-          <thead><tr><th>Guru</th><th>Subtest / Mapel</th><th>Kelas</th><th>Kontak</th></tr></thead>
-          <tbody>${courses.map(({ c }) => {
-            const t = DB.getUser(c.teacherId);
-            if (!t) return '';
-            return `<tr>
+          <thead><tr><th>Tutor</th><th>Subtest / Mapel</th><th>Kelas</th><th>Kontak</th></tr></thead>
+          <tbody>${courses.flatMap(({ c }) => DB.courseTeachers(c).map(t => `<tr>
               <td><strong>${UI.esc(t.name)}</strong></td>
-              <td>${UI.esc(t.subject || '-')}</td>
+              <td>${UI.esc(DB.userSubjectsLabel(t) || '-')}</td>
               <td>${UI.esc(c.title)}</td>
-              <td class="muted small">${UI.esc(t.email || '-')}${t.whatsapp ? ' • ' + UI.esc(t.whatsapp) : ''}</td>
-            </tr>`;
-          }).join('')}</tbody>
+              <td class="muted small">${UI.esc(t.email || '-')}${t.whatsapp ? ' • ' + UI.esc(t.whatsapp) : ''}
+                <button class="btn btn-sm btn-ghost" data-chat-teacher="${UI.esc(t.id)}">💭 Hubungi</button></td>
+            </tr>`)).join('')}</tbody>
         </table></div>`}
       </div>
     `;
@@ -450,13 +452,13 @@
       if (!course || !DB.canViewWhiteboard(Dashboard.currentUser, course, child.id)) {
         UI.toast('Whiteboard kelas tidak dapat dibuka.', 'error'); return;
       }
-      UI.modal.open(`Whiteboard — ${course.title}`, '<div id="parentWhiteboard"></div>');
-      Whiteboard.mount({ container: document.getElementById('parentWhiteboard'), course,
+      UI.modal.open(`Whiteboard — ${DB.courseTitle(course)}`, '<div id="parentWhiteboard"></div>', { fullscreenToggle: true, fullKey: 'parentWb' });
+      WbHub.render({ container: document.getElementById('parentWhiteboard'), course,
         user: Dashboard.currentUser, childId: child.id });
     }));
 
     el.querySelectorAll('[data-chat-teacher]').forEach(b => b.addEventListener('click', () => {
-      UI.toast('Membuka menu Chat Guru...', 'info');
+      UI.toast('Membuka menu Chat Tutor...', 'info');
       Dashboard.navigate('chat');
     }));
   }
@@ -502,6 +504,7 @@
         </div>`;
 
     el.innerHTML = `
+      ${global.UtbkTarget ? UtbkTarget.cardHtml(child, { title: 'Target Skor UTBK ' + child.name.split(' ')[0] }) : ''}
       <div class="stats-grid">
         <div class="stat-card accent-primary"><div class="label">Level Saat Ini</div><div class="value">${st.level}</div><div class="sub">${st.points} poin aktivitas</div></div>
         <div class="stat-card accent-success"><div class="label">Tren Nilai Tugas</div><div class="value" style="font-size:16px;">${trendBadge(asgTrend)}</div></div>
@@ -543,7 +546,7 @@
   function renderKeuangan(el, child) {
     const payments = DB.getPaymentsByStudent(child.id).slice().sort((a, b) => (b.paidAt || b.createdAt) - (a.paidAt || a.createdAt));
     const paid = payments.filter(p => p.status === 'lunas').reduce((s, p) => s + (p.amount || 0), 0);
-    const pending = payments.filter(p => p.status !== 'lunas').reduce((s, p) => s + (p.amount || 0), 0);
+    const pending = payments.filter(p => p.status !== 'lunas' && p.status !== 'dibatalkan').reduce((s, p) => s + (p.amount || 0), 0);
     const courses = DB.getEnrollmentsByStudent(child.id).map(e => DB.getCourse(e.courseId)).filter(Boolean);
     const billed = courses.reduce((s, c) => s + (c.price || 0), 0);
 
@@ -558,12 +561,14 @@
         <div class="card-header">${UI.secHead('💰', 'Riwayat Pembayaran', `Tagihan dan pembayaran ${UI.esc(child.name)}`)}</div>
         ${payments.length === 0 ? emptyState('Belum ada transaksi pembayaran.') : `
         <div class="table-wrap"><table class="table">
-          <thead><tr><th>Tanggal</th><th>Kelas / Keterangan</th><th>Jumlah</th><th>Metode</th><th>Status</th><th>Catatan</th></tr></thead>
+          <thead><tr><th>Tanggal</th><th>Jenis</th><th>Kelas / Keterangan</th><th>Jumlah</th><th>Metode</th><th>Status</th><th>Catatan</th></tr></thead>
           <tbody>${payments.map(p => {
             const c = p.courseId ? DB.getCourse(p.courseId) : null;
+            const k = DB.paymentKindMeta(DB.paymentKind(p));
             return `<tr>
               <td>${UI.fmtDate(p.paidAt || p.createdAt)}</td>
-              <td>${UI.esc(c ? c.title : 'Umum')}</td>
+              <td>${UI.esc(k.icon + ' ' + k.label)}${p.fineReason ? `<div class="muted small">${UI.esc(p.fineReason)}</div>` : ''}</td>
+              <td>${UI.esc(c ? DB.courseTitle(c) : 'Umum')}</td>
               <td><strong>${UI.fmtRp(p.amount)}</strong></td>
               <td>${UI.esc(p.method || '-')}</td>
               <td>${p.status === 'lunas' ? '<span class="badge badge-success">Lunas</span>' : '<span class="badge badge-warning">' + UI.esc(p.status || '-') + '</span>'}</td>
@@ -599,7 +604,7 @@
             <div class="form-group"><label>No. Telepon</label>
               <input name="phone" value="${UI.esc(user.phone || '')}" placeholder="08xxxxxxxxxx" /></div>
           </div>
-          <div class="form-group"><label>Hubungan dengan Siswa</label>
+          <div class="form-group"><label>Hubungan dengan Mentee</label>
             <select name="relation">
               ${['Ayah', 'Ibu', 'Wali', 'Kakak', 'Lainnya'].map(r =>
                 `<option value="${r}" ${(user.relation || 'Wali') === r ? 'selected' : ''}>${r}</option>`).join('')}
@@ -648,7 +653,7 @@
       if (pw) patch.password = pw;
       DB.updateUser(user.id, patch);
       UI.toast('Profil diperbarui.');
-      UI.reloadAfterSync(500);
+      Dashboard.refreshSelf();
     });
   }
 

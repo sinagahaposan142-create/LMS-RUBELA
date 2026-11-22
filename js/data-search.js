@@ -147,7 +147,7 @@
       clearBtn.classList.toggle('is-hidden', !state.q);
 
       results.innerHTML = pageItems.length
-        ? o.render(pageItems, { query: state.q, highlight: (t) => highlight(t, state.q), start })
+        ? o.render(pageItems, { query: state.q, highlight: (t) => highlight(t, state.q), start, sort: state.sort })
         : `<div class="empty"><div class="empty-icon">🔎</div>${escHtml(active ? 'Tidak ada data yang cocok dengan pencarian/filter.' : o.empty)}</div>`;
 
       pager.innerHTML = pages > 1 ? `
@@ -160,7 +160,7 @@
         box.scrollIntoView({ behavior: 'smooth', block: 'start' });
       }));
 
-      if (typeof o.onPaint === 'function') o.onPaint(results, { query: state.q, list });
+      if (typeof o.onPaint === 'function') o.onPaint(results, { query: state.q, list, sort: state.sort });
       if (global.Responsive) Responsive.apply(results);
     }
 

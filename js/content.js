@@ -141,9 +141,16 @@
     if (!global.Topics || !course || !course.subtest) return '';
     return Topics.pickerHtml('ceTp', { hint: `Mengikuti subtest kelas: ${course.subtest}.` });
   }
-  function bindTopicField(root, course, user, draft, onDirty) {
-    if (!global.Topics || !course || !course.subtest) return;
-    Topics.bindPicker(root, {
+  /* Konten baru: Materi bawaan = Rencana Materi minggu ini (sekali per formulir). */
+  const autoTopicDone = new WeakSet();
+  function bindTopicField(root, course, user, draft, onDirty, isNew) {
+    if (!global.Topics || !course || !course.subtest) return null;
+    if (isNew && !draft.topicId && !autoTopicDone.has(draft)) {
+      autoTopicDone.add(draft);
+      const mp = DB.materialPlanForDate(course.id, UI.todayYMD());
+      if (mp && mp.topicId && Topics.get(mp.topicId)) { draft.topicId = mp.topicId; draft.subtopicId = mp.subtopicId || null; }
+    }
+    return Topics.bindPicker(root, {
       user, subtest: course.subtest, value: { topicId: draft.topicId, subtopicId: draft.subtopicId },
       onChange: (v) => { draft.topicId = v.topicId; draft.subtopicId = v.subtopicId; onDirty(); }
     });
@@ -151,6 +158,102 @@
   function topicRef(course, draft) {
     if (!global.Topics || !course || !course.subtest) return {};
     return Topics.sanitizeRef(course.subtest, draft.topicId, draft.subtopicId);
+  }
+  /** Nilai awal dari Rencana Materi (tab Rencana Materi di Ruang Kelas). */
+  function prefillOf(o, editing) {
+    const p = !editing && o.prefill ? o.prefill : null;
+    return {
+      title: p ? String(p.title || '') : '', topicId: p ? p.topicId || null : null, subtopicId: p ? p.subtopicId || null : null,
+      materialPlanId: editing ? (editing.materialPlanId || null) : (p ? p.materialPlanId || null : null)
+    };
+  }
+  /**
+   * Pilihan judul dari Rencana Materi & Materi subtest (js/syllabus.js); tetap bisa diketik bebas.
+   * Memilih item juga mengisi Materi/Sub Materi (bila ada pemilihnya) dan menautkan konten ke rencananya.
+   */
+  function bindTitlePicker(main, course, draft, topicPick, onDirty) {
+    const input = main.querySelector('#ceTitle');
+    if (!input || !global.Syllabus) return;
+    Syllabus.attachPicker(input, {
+      courseId: course.id,
+      onPick: (it) => {
+        draft.title = input.value;
+        draft.materialPlanId = it.planId || null;
+        if (it.topicId) {
+          draft.topicId = it.topicId; draft.subtopicId = it.subtopicId || null;
+          if (topicPick && topicPick.set) topicPick.set({ topicId: draft.topicId, subtopicId: draft.subtopicId });
+        }
+        onDirty();
+      }
+    });
+    // Judul diketik ulang sehingga tidak lagi sama dengan rencana → tautan rencana dilepas.
+    input.addEventListener('input', (e) => {
+      if (!e.isTrusted || !draft.materialPlanId) return;
+      const m = DB.getMaterialPlan(draft.materialPlanId);
+      if (!m || input.value.trim().toLowerCase() !== DB.materialPlanLabel(m).toLowerCase()) draft.materialPlanId = null;
+    });
+  }
+
+  /* =====================================================================
+   * Waktu pertemuan konten (tanggal, hari, bulan, tahun, jam)
+   * Materi sering dibuat pada hari yang berbeda dengan kelasnya, jadi waktu
+   * pertemuan dipilih sendiri. Urutan kelas bawaan mengikuti waktu ini
+   * (paling awal di atas).
+   * ===================================================================*/
+  const DAY_ID = ['Minggu', 'Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu'];
+  const MON_ID = ['Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni', 'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'];
+  /** "Senin, 17 November 2026 • 19.20 WIB" dari nilai input datetime-local. */
+  function whenLabel(val) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(String(val || ''));
+    if (!m) return 'Pilih tanggal dan jam pertemuan.';
+    const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+    return `${DAY_ID[d.getDay()]}, ${Number(m[3])} ${MON_ID[d.getMonth()]} ${m[1]} • ${m[4]}.${m[5]} ${UI.getTimezone()}`;
+  }
+  function whenFieldHtml(course, ts, label) {
+    const val = UI.toDateTimeLocalInput(ts);
+    const opts = DB.contentMeetingOptions(course.id).slice(0, 60);
+    return `
+      <div class="ce-when">
+        <div class="form-row">
+          <div class="form-group">
+            <label for="ceWhen">${esc(label || 'Waktu Pertemuan')}</label>
+            <input id="ceWhen" name="when" type="datetime-local" required value="${esc(val)}" />
+          </div>
+          <div class="form-group">
+            <label for="ceWhenPlan">Ambil dari jadwal kelas</label>
+            <select id="ceWhenPlan">
+              <option value="">${opts.length ? '— pilih pertemuan —' : 'Belum ada pertemuan terjadwal'}</option>
+              ${opts.map(x => `<option value="${esc(UI.toDateTimeLocalInput(x.ts))}">${esc(UI.fmtYMD(x.plan.date))} • ${esc(x.plan.time || '--:--')}${x.plan.topic ? ' — ' + esc(String(x.plan.topic).slice(0, 50)) : ''}</option>`).join('')}
+            </select>
+          </div>
+        </div>
+        <div class="ce-when-day" id="ceWhenDay" aria-live="polite">🗓️ ${esc(whenLabel(val))}</div>
+        <div class="muted small">Urutan kelas mengikuti waktu ini: yang paling awal tampil paling atas. Posisi masih bisa dinaikkan/diturunkan dari daftar.</div>
+      </div>`;
+  }
+  function bindWhenField(main, onChange) {
+    const input = main.querySelector('#ceWhen');
+    const pick = main.querySelector('#ceWhenPlan');
+    const day = main.querySelector('#ceWhenDay');
+    if (!input) return;
+    const paint = () => { day.textContent = '🗓️ ' + whenLabel(input.value); };
+    input.addEventListener('input', () => { if (pick) pick.value = ''; paint(); onChange(); });
+    if (pick) pick.addEventListener('change', () => { if (pick.value) { input.value = pick.value; paint(); onChange(); } });
+  }
+  /** Nilai waktu dari form (ms) atau null bila kosong/tidak valid. */
+  function readWhen(form) {
+    const el = form.querySelector('#ceWhen');
+    const ts = el && el.value ? UI.tzInputToUtc(el.value) : null;
+    return Number.isFinite(ts) && ts > 0 ? ts : null;
+  }
+  /** Waktu berubah saat edit → posisi manual dilepas agar urutan kembali mengikuti waktu. */
+  function whenPatch(editing, ts, field) {
+    const out = {};
+    const minute = (x) => Math.floor((Number(x) || 0) / 60000);
+    if (editing && minute(DB.contentWhen(editing)) === minute(ts)) return out;     // tidak diubah: nilai asli dipertahankan
+    out[field] = ts;
+    if (editing) out.sortKey = null;
+    return out;
   }
 
   /* =====================================================================
@@ -167,12 +270,15 @@
       return;
     }
 
+    const pre = prefillOf(o, editing);
     const draft = {
-      title: editing ? editing.title : '',
+      title: editing ? editing.title : pre.title,
       content: editing ? editing.content : '',
       link: editing ? (editing.link || '') : '',
-      topicId: editing ? (editing.topicId || null) : null,
-      subtopicId: editing ? (editing.subtopicId || null) : null
+      topicId: editing ? (editing.topicId || null) : pre.topicId,
+      subtopicId: editing ? (editing.subtopicId || null) : pre.subtopicId,
+      materialPlanId: pre.materialPlanId,
+      when: editing ? DB.contentWhen(editing) : DB.defaultContentWhen(course.id)
     };
     let dirty = false;
 
@@ -191,6 +297,7 @@
             <input id="ceTitle" name="title" required value="${esc(draft.title)}"
                    placeholder="mis. Barisan & Deret Aritmetika" />
           </div>
+          ${whenFieldHtml(course, draft.when, 'Waktu Pertemuan Materi')}
           ${topicFieldHtml(course)}
           ${ownerFieldHtml(user, course, editing)}
         </div>
@@ -212,13 +319,15 @@
             <label for="ceLink">Tautan pendukung</label>
             <input id="ceLink" name="link" type="url" value="${esc(draft.link)}"
                    placeholder="https://drive.google.com/..." />
-            <div class="muted small">Tautan Google Drive, YouTube, atau situs rujukan. Tampil sebagai tombol di halaman siswa.</div>
+            <div class="muted small">Tautan Google Drive, YouTube, atau situs rujukan. Tampil sebagai tombol di halaman mentee.</div>
           </div>
         </div>
       </form>`;
 
     const main = wsEl.querySelector('#ceMain');
-    bindTopicField(main, course, user, draft, () => { dirty = true; });
+    const matTopics = bindTopicField(main, course, user, draft, () => { dirty = true; }, !editing);
+    bindWhenField(main, () => { dirty = true; paintPreview(); });
+    bindTitlePicker(main, course, draft, matTopics, () => { dirty = true; paintPreview(); });
     Editor.attach(main, {
       onInput: (el) => {
         if (el.id === 'ceContent') { draft.content = el.innerHTML; dirty = true; paintPreview(); }
@@ -234,13 +343,13 @@
     function paintPreview() {
       wsEl.querySelector('#ceSide').innerHTML = `
         <div class="ce-side-head">
-          <h3>👁️ Pratinjau Siswa</h3>
-          <p class="muted small">Tampilan materi ini di halaman siswa</p>
+          <h3>👁️ Pratinjau Mentee</h3>
+          <p class="muted small">Tampilan materi ini di halaman mentee</p>
         </div>
         <div class="ce-preview">
           <div class="list-item">
             <div class="title">${esc(draft.title || '(judul belum diisi)')}</div>
-            <div class="meta">${creditHtml({ createdBy: readOwnerId(main.querySelector('#ceForm') || main, user, course) }, course)} • ${UI.fmtDate(Date.now())}</div>
+            <div class="meta">${creditHtml({ createdBy: readOwnerId(main.querySelector('#ceForm') || main, user, course) }, course)} • 🗓️ ${UI.fmtDateTime(readWhen(main) || Date.now())}</div>
             <div class="content rt-content">${draft.content ? RichText.render(draft.content) : '<span class="muted">Isi materi belum ditulis.</span>'}</div>
             ${draft.link && /^https?:\/\//i.test(draft.link)
               ? `<div class="mt-1"><a href="${esc(draft.link)}" target="_blank" rel="noopener">Buka tautan →</a></div>` : ''}
@@ -255,13 +364,16 @@
       const title = form.querySelector('#ceTitle').value.trim();
       if (!title) { UI.toast('Judul materi wajib diisi.', 'error'); return; }
       if (!RichText.plain(draft.content, 400).trim()) { UI.toast('Isi materi masih kosong.', 'error'); return; }
+      const when = readWhen(form);
+      if (!when) { UI.toast('Waktu pertemuan materi wajib diisi.', 'error'); return; }
 
       const base = Object.assign({
         courseId: course.id,
         title,
         content: RichText.sanitize(draft.content),
-        link: form.querySelector('#ceLink').value.trim()
-      }, topicRef(course, draft));
+        link: form.querySelector('#ceLink').value.trim(),
+        materialPlanId: draft.materialPlanId || null
+      }, topicRef(course, draft), whenPatch(editing, when, 'heldAt'));
       let saved;
       if (editing) {
         const patch = DB.stampEditor(base, user);
@@ -290,15 +402,18 @@
       return;
     }
 
+    const pre = prefillOf(o, editing);
     const draft = {
-      title: editing ? editing.title : '',
+      title: editing ? editing.title : pre.title,
       description: editing ? (editing.description || '') : '',
       link: editing ? (editing.link || '') : '',
       sections: editing && editing.sections && editing.sections.length
         ? JSON.parse(JSON.stringify(editing.sections))
         : [{ title: '', content: '' }],
-      topicId: editing ? (editing.topicId || null) : null,
-      subtopicId: editing ? (editing.subtopicId || null) : null
+      topicId: editing ? (editing.topicId || null) : pre.topicId,
+      subtopicId: editing ? (editing.subtopicId || null) : pre.subtopicId,
+      materialPlanId: pre.materialPlanId,
+      when: editing ? DB.contentWhen(editing) : DB.defaultContentWhen(course.id)
     };
     let dirty = false;
     let activeSec = 0;
@@ -328,6 +443,7 @@
               <label for="ceLink">Tautan Modul (opsional)</label>
               <input id="ceLink" name="link" type="url" value="${esc(draft.link)}" placeholder="https://..." />
             </div>
+            ${whenFieldHtml(course, draft.when, 'Waktu Pertemuan Modul')}
             ${topicFieldHtml(course)}
             ${ownerFieldHtml(user, course, editing)}
           </div>
@@ -364,7 +480,9 @@
         </form>`;
 
       const main = wsEl.querySelector('#ceMain');
-      bindTopicField(main, course, user, draft, () => { dirty = true; });
+      const modTopics = bindTopicField(main, course, user, draft, () => { dirty = true; }, !editing);
+      bindWhenField(main, () => { draft.when = readWhen(main) || draft.when; dirty = true; });
+      bindTitlePicker(main, course, draft, modTopics, () => { dirty = true; paintPreview(); });
       Editor.attach(main, {
         onInput: (el) => {
           if (el.id === 'ceSecContent') {
@@ -409,7 +527,7 @@
       const filled = draft.sections.filter(s => (s.title || '').trim() || RichText.plain(s.content, 50).trim());
       wsEl.querySelector('#ceSide').innerHTML = `
         <div class="ce-side-head">
-          <h3>👁️ Pratinjau Siswa</h3>
+          <h3>👁️ Pratinjau Mentee</h3>
           <p class="muted small">${filled.length} bagian akan tampil</p>
         </div>
         <div class="ce-preview">
@@ -442,14 +560,17 @@
         .map(s => ({ title: (s.title || '').trim(), content: RichText.sanitize(s.content || '') }))
         .filter(s => s.title || RichText.plain(s.content, 50).trim());
       if (!sections.length) { UI.toast('Isi minimal satu bagian modul.', 'error'); return; }
+      const when = readWhen(form);
+      if (!when) { UI.toast('Waktu pertemuan modul wajib diisi.', 'error'); return; }
 
       const base = Object.assign({
         courseId: course.id,
         title,
         description: form.querySelector('#ceDesc').value.trim(),
         link: form.querySelector('#ceLink').value.trim(),
-        sections
-      }, topicRef(course, draft));
+        sections,
+        materialPlanId: draft.materialPlanId || null
+      }, topicRef(course, draft), whenPatch(editing, when, 'heldAt'));
       let saved;
       if (editing) {
         const patch = DB.stampEditor(base, user);
@@ -478,12 +599,16 @@
       return;
     }
 
+    const pre = prefillOf(o, editing);
     const draft = {
-      title: editing ? editing.title : '',
+      title: editing ? editing.title : pre.title,
+      topicId: editing ? (editing.topicId || null) : pre.topicId,
+      subtopicId: editing ? (editing.subtopicId || null) : pre.subtopicId,
+      materialPlanId: pre.materialPlanId,
       url: editing ? editing.url : '',
       notes: editing ? (editing.notes || '') : '',
       duration: editing ? Math.round((editing.duration || 0) / 60) : 90,
-      date: UI.toDateInput(editing ? editing.recordedAt : Date.now())
+      when: editing ? DB.contentWhen(editing) : DB.defaultContentWhen(course.id)
     };
     let dirty = false;
 
@@ -506,15 +631,10 @@
             <label for="ceUrl">URL Video (YouTube, Vimeo, Drive, atau mp4)</label>
             <input id="ceUrl" name="url" type="url" required value="${esc(draft.url)}" placeholder="https://..." />
           </div>
-          <div class="form-row">
-            <div class="form-group">
-              <label for="ceDate">Tanggal Rekam</label>
-              <input id="ceDate" name="date" type="date" required value="${esc(draft.date)}" />
-            </div>
-            <div class="form-group">
-              <label for="ceDur">Durasi (menit)</label>
-              <input id="ceDur" name="duration" type="number" min="0" max="600" value="${draft.duration}" />
-            </div>
+          ${whenFieldHtml(course, draft.when, 'Waktu Pertemuan / Rekaman')}
+          <div class="form-group">
+            <label for="ceDur">Durasi (menit)</label>
+            <input id="ceDur" name="duration" type="number" min="0" max="600" value="${draft.duration}" />
           </div>
           ${ownerFieldHtml(user, course, editing)}
         </div>
@@ -528,10 +648,12 @@
       </form>`;
 
     const main = wsEl.querySelector('#ceMain');
+    bindTitlePicker(main, course, draft, null, () => { dirty = true; paintPreview(); });
     Editor.attach(main, {
       onInput: (el) => { if (el.id === 'ceNotes') { draft.notes = el.innerHTML; dirty = true; paintPreview(); } }
     });
-    ['ceTitle', 'ceUrl', 'ceDate', 'ceDur'].forEach(id => {
+    bindWhenField(main, () => { dirty = true; paintPreview(); });
+    ['ceTitle', 'ceUrl', 'ceDur'].forEach(id => {
       main.querySelector('#' + id).addEventListener('input', () => { dirty = true; paintPreview(); });
     });
 
@@ -540,8 +662,8 @@
       const dur = Number(main.querySelector('#ceDur').value) || 0;
       wsEl.querySelector('#ceSide').innerHTML = `
         <div class="ce-side-head">
-          <h3>👁️ Pratinjau Siswa</h3>
-          <p class="muted small">Tampilan rekaman di halaman siswa</p>
+          <h3>👁️ Pratinjau Mentee</h3>
+          <p class="muted small">Tampilan rekaman di halaman mentee</p>
         </div>
         <div class="ce-preview">
           <div class="list-item">
@@ -549,7 +671,7 @@
               <div class="title">${esc(main.querySelector('#ceTitle').value || '(judul belum diisi)')}</div>
               <span class="muted small">${UI.fmtDuration(dur * 60)}</span>
             </div>
-            <div class="meta">${creditHtml({ createdBy: readOwnerId(main, user, course) }, course)}</div>
+            <div class="meta">${creditHtml({ createdBy: readOwnerId(main, user, course) }, course)} • 🗓️ ${UI.fmtDateTime(readWhen(main) || Date.now())}</div>
             ${url && /^https?:\/\//i.test(url)
               ? Shared.videoEmbedHtml(url)
               : '<div class="empty" style="padding:18px;"><div class="empty-icon">🎥</div>Tempel URL video untuk melihat pratinjau.</div>'}
@@ -566,15 +688,17 @@
       const url = form.querySelector('#ceUrl').value.trim();
       if (!title) { UI.toast('Judul rekaman wajib diisi.', 'error'); return; }
       if (!/^https?:\/\//i.test(url)) { UI.toast('URL video belum valid.', 'error'); return; }
+      const when = readWhen(form);
+      if (!when) { UI.toast('Waktu pertemuan rekaman wajib diisi.', 'error'); return; }
 
-      const base = {
+      const base = Object.assign({
         courseId: course.id,
         title,
         url,
+        materialPlanId: draft.materialPlanId || null,
         notes: RichText.sanitize(draft.notes),
-        duration: (Number(form.querySelector('#ceDur').value) || 0) * 60,
-        recordedAt: new Date(form.querySelector('#ceDate').value).getTime() || Date.now()
-      };
+        duration: (Number(form.querySelector('#ceDur').value) || 0) * 60
+      }, topicRef(course, draft), whenPatch(editing, when, 'recordedAt'));
       let saved;
       if (editing) {
         const patch = DB.stampEditor(base, user);
@@ -601,7 +725,7 @@
    * ===================================================================*/
   const ASSIGN_MODES = [
     { key: 'uraian', icon: '✍️', label: 'Jawaban Uraian',
-      desc: 'Siswa menulis jawaban bebas. Dinilai manual oleh tutor.' },
+      desc: 'Mentee menulis jawaban bebas. Dinilai manual oleh tutor.' },
     { key: 'soal', icon: '🧮', label: 'Berbasis Soal',
       desc: 'Susun dari Bank Soal dengan 8 format soal. Nilai otomatis untuk format objektif.' }
   ];
@@ -617,10 +741,15 @@
       return;
     }
 
+    const pre = prefillOf(o, editing);
     const draft = {
-      title: editing ? editing.title : '',
+      title: editing ? editing.title : pre.title,
+      topicId: editing ? (editing.topicId || null) : pre.topicId,
+      subtopicId: editing ? (editing.subtopicId || null) : pre.subtopicId,
+      materialPlanId: pre.materialPlanId,
       description: editing ? (editing.description || '') : '',
-      dueDate: UI.toDateInput(editing ? editing.dueDate : (Date.now() + 7 * 86400000)),
+      // Tanggal & jam di zona waktu LMS; tugas baru bawaan 7 hari lagi pukul 23.59.
+      dueDate: editing ? UI.utcToTzInput(DB.assignmentBaseDue(editing)) : UI.utcToTzInput(Date.now() + 7 * 86400000).slice(0, 10) + 'T23:59',
       mode: editing ? (editing.mode || 'uraian') : 'uraian',
       questionIds: editing && Array.isArray(editing.questionIds) ? editing.questionIds.slice() : [],
       maxScore: editing ? (editing.maxScore || 100) : 100,
@@ -677,8 +806,9 @@
             </div>
             <div class="form-row">
               <div class="form-group">
-                <label for="ceDue">Batas Pengumpulan</label>
-                <input id="ceDue" name="dueDate" type="date" required value="${esc(draft.dueDate)}" />
+                <label for="ceDue">Batas Pengumpulan (${esc(UI.getTimezone())})</label>
+                <input id="ceDue" name="dueDate" type="datetime-local" required value="${esc(draft.dueDate)}" />
+                <div class="muted small">Setelah jam ini mentee tidak dapat mengirim. Susulan dibuka dari Rekap tugas.</div>
               </div>
               <div class="form-group">
                 <label for="ceMax">Nilai Maksimum</label>
@@ -704,7 +834,7 @@
             <h3 class="ce-h">3. Instruksi Tugas</h3>
             ${Editor.toolbarHtml('ceDesc')}
             <div id="ceDesc" class="qe-editor" contenteditable="true"
-                 data-ph="Jelaskan apa yang harus dikerjakan siswa. Rumus, tabel, gambar, dan tautan tersedia.">${draft.description}</div>
+                 data-ph="Jelaskan apa yang harus dikerjakan mentee. Rumus, tabel, gambar, dan tautan tersedia.">${draft.description}</div>
           </div>
 
           <div class="ce-card">
@@ -738,6 +868,7 @@
         </form>`;
 
       const main = wsEl.querySelector('#ceMain');
+      bindTitlePicker(main, course, draft, null, () => { dirty = true; paintPreview(); });
       Editor.attach(main, {
         onInput: (el) => { if (el.id === 'ceDesc') { draft.description = el.innerHTML; dirty = true; paintPreview(); } }
       });
@@ -807,7 +938,6 @@
       draft.description = (wsEl.querySelector('#ceDesc') || {}).innerHTML || draft.description;
       draft.rubric = (wsEl.querySelector('#ceRubric') || {}).value || draft.rubric;
       let sub = course.subtest || (DB.SUBTESTS[0] && DB.SUBTESTS[0].name);
-      let q = '';
 
       Editor.openSubDialog('Ambil Soal dari Bank Soal', `
         <div class="form-row">
@@ -890,7 +1020,7 @@
       const autoCount = qs.filter(q => (q.questionType || 'Pilihan Ganda') !== 'Esai').length;
       wsEl.querySelector('#ceSide').innerHTML = `
         <div class="ce-side-head">
-          <h3>👁️ Pratinjau Siswa</h3>
+          <h3>👁️ Pratinjau Mentee</h3>
           <p class="muted small">${isSoal ? `${qs.length} soal • ${autoCount} dinilai otomatis` : 'jawaban uraian'}</p>
         </div>
         <div class="ce-preview">
@@ -900,13 +1030,13 @@
               <span class="badge badge-info">${isSoal ? 'Berbasis Soal' : 'Uraian'}</span>
             </div>
             <div class="meta">${creditHtml({ createdBy: readOwnerId(wsEl.querySelector('#ceForm') || wsEl, user, course) }, course)}
-              • Batas ${draft.dueDate ? UI.fmtYMD(draft.dueDate) : '-'}</div>
+              • Batas ${draft.dueDate ? UI.fmtDateTime(UI.tzInputToUtc(draft.dueDate)) : '-'}</div>
             <div class="content rt-content">${draft.description ? RichText.render(draft.description)
               : '<span class="muted">Instruksi belum ditulis.</span>'}</div>
             ${isSoal ? (qs.length ? `<ol class="ce-prev-q">${qs.map(q =>
               `<li><span class="muted small">${esc(q.questionType || '')}</span><div class="rt-content">${RichText.render(q.text || '')}</div></li>`).join('')}</ol>`
               : '<div class="empty" style="padding:16px;"><div class="empty-icon">📚</div>Belum ada soal.</div>')
-              : '<div class="ce-prev-answer">Kolom jawaban uraian siswa</div>'}
+              : '<div class="ce-prev-answer">Kolom jawaban uraian mentee</div>'}
           </div>
         </div>`;
     }
@@ -919,22 +1049,25 @@
       const due = form.querySelector('#ceDue').value;
       if (!title) { UI.toast('Judul tugas wajib diisi.', 'error'); return; }
       if (!due) { UI.toast('Batas pengumpulan wajib diisi.', 'error'); return; }
+      if (!editing && !(UI.tzInputToUtc(due) > Date.now())) { UI.toast('Batas pengumpulan harus di masa depan.', 'error'); return; }
       if (!RichText.plain(draft.description, 400).trim()) { UI.toast('Instruksi tugas masih kosong.', 'error'); return; }
       if (draft.mode === 'soal' && !draft.questionIds.length) {
         UI.toast('Tugas berbasis soal membutuhkan minimal satu soal.', 'error');
         return;
       }
 
-      const base = {
+      const base = Object.assign({
         courseId: course.id,
         title,
+        materialPlanId: draft.materialPlanId || null,
         description: RichText.sanitize(draft.description),
-        dueDate: new Date(due).getTime(),
+        dueDate: UI.tzInputToUtc(due),
+        dueHasTime: true,
         mode: draft.mode,
         questionIds: draft.mode === 'soal' ? draft.questionIds.slice() : [],
         rubric: form.querySelector('#ceRubric').value.trim(),
         maxScore: Math.max(1, Math.min(100, Number(form.querySelector('#ceMax').value) || 100))
-      };
+      }, topicRef(course, draft));
       let saved;
       if (editing) {
         const patch = DB.stampEditor(base, user);
@@ -947,7 +1080,7 @@
         if (ids.length) {
           DB.notifyUsers(ids, {
             type: 'tugas', icon: '📝', title: 'Tugas baru',
-            body: `${title} — ${DB.courseTitle(course)}. Batas ${UI.fmtDate(base.dueDate)}.`,
+            body: `${title} — ${DB.courseTitle(course)}. Batas ${UI.fmtDateTime(base.dueDate)}.`,
             link: 'assignments'
           });
         }
@@ -958,8 +1091,52 @@
     });
   }
 
+  /* =====================================================================
+   * Urutan kelas (▲▼) untuk daftar Materi, Modul, dan Rekaman
+   * ===================================================================*/
+  const ORDER_SORT = 'order';
+  /** Opsi urutan standar untuk DataSearch: "Urutan kelas" (bawaan), lalu terbaru & judul. */
+  function orderSorts() {
+    return [
+      { key: ORDER_SORT, label: 'Urutan kelas', cmp: DB.contentCmp },
+      { key: 'new', label: 'Pertemuan terbaru', cmp: (a, b) => DB.contentWhen(b) - DB.contentWhen(a) },
+      { key: 'title', label: 'Judul A–Z', cmp: (a, b) => String(a.title || '').localeCompare(String(b.title || ''), 'id') }
+    ];
+  }
+  /** Daftar lintas kelas: dikelompokkan per kelas, tiap kelas mengikuti urutan kelasnya. */
+  function courseOrderSorts() {
+    const title = (x) => { const c = DB.getCourse(x.courseId); return c ? DB.courseTitle(c) : ''; };
+    return [{ key: ORDER_SORT, label: 'Urutan kelas', cmp: (a, b) => title(a).localeCompare(title(b), 'id') || DB.contentCmp(a, b) }]
+      .concat(orderSorts().slice(1));
+  }
+  /** Boleh mengatur urutan konten kelas ini? Admin & tutor kelas (konten tutor lain juga). */
+  function canReorder(user, course) {
+    return !!(user && course && (user.role === 'admin' || (user.role === 'guru' && DB.courseTeacherIds(course).includes(user.id))));
+  }
+  /**
+   * Nomor urut + tombol naik/turun. `ordered` = seluruh konten kelas dalam urutan kelas.
+   * Tombol hanya tampil bila daftar sedang diurutkan "Urutan kelas".
+   */
+  function orderControlsHtml(kind, rec, ordered, user, course, sortKey) {
+    const pos = ordered.findIndex(x => x.id === rec.id);
+    if (pos < 0) return '';
+    const no = `<span class="order-no" title="Urutan ke-${pos + 1} di kelas">${pos + 1}</span>`;
+    if (!canReorder(user, course) || (sortKey && sortKey !== ORDER_SORT)) return `<span class="order-ctl">${no}</span>`;
+    return `<span class="order-ctl" role="group" aria-label="Atur urutan">${no}
+      <button type="button" class="btn btn-sm btn-secondary" data-order-move="${esc(kind)}:${esc(rec.id)}:-1" ${pos === 0 ? 'disabled' : ''} title="Naikkan posisi" aria-label="Naikkan posisi"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 15 6-6 6 6"/></svg></button>
+      <button type="button" class="btn btn-sm btn-secondary" data-order-move="${esc(kind)}:${esc(rec.id)}:1" ${pos === ordered.length - 1 ? 'disabled' : ''} title="Turunkan posisi" aria-label="Turunkan posisi"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button></span>`;
+  }
+  function bindOrderControls(root, user, course, reload) {
+    root.querySelectorAll('[data-order-move]').forEach(b => b.addEventListener('click', () => {
+      if (!canReorder(user, course)) { UI.toast('Hanya admin atau tutor kelas ini yang dapat mengatur urutan.', 'error'); return; }
+      const [kind, id, dir] = b.dataset.orderMove.split(':');
+      if (DB.moveContent(kind, id, Number(dir))) reload();
+    }));
+  }
+
   global.ContentEditor = {
     openMaterial, openModule, openRecording, openAssignment,
+    orderSorts, courseOrderSorts, orderControlsHtml, bindOrderControls, canReorder, ORDER_SORT,
     closeWorkspace,
     creditHtml, metaHtml, ownerFieldHtml, readOwnerId,
     openWorkspace, bindBack,

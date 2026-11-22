@@ -21,6 +21,7 @@
     if (section === 'cbt') return renderCbtSection(container, user);
     if (section === 'assignments') return renderAssignments(container, user);
     if (section === 'grades') return renderGrades(container, user);
+    if (section === 'bank-salah') return WrongBank.render(container, user);
     if (section === 'absensi') return renderAbsensiSection(container, user);
     if (section === 'leaderboard') return Shared.renderLeaderboard(container, user);
     if (section === 'ai-tools') return Shared.renderAiTools(container, user);
@@ -61,7 +62,8 @@
           <h2>Selamat Datang, <span class="hl">${UI.esc(user.name)}</span></h2>
           ${dreamUniv
             ? `<p class="wh-sub">Calon Mahasiswa <strong>${UI.esc(dreamUniv)}</strong>${dreamMajor ? ` — ${UI.esc(dreamMajor)}` : ''}. Semangat, satu langkah kecil hari ini mendekatkanmu ke kampus impian! 🚀</p>
-               <div class="wh-dream">🎓 Target: ${UI.esc(dreamUniv)}${dreamMajor ? ' • ' + UI.esc(dreamMajor) : ''}</div>`
+               <div class="wh-dream">🎓 Target: ${UI.esc(dreamUniv)}${dreamMajor ? ' • ' + UI.esc(dreamMajor) : ''}${DB.utbkTarget(user) ? ` • skor ${DB.utbkTarget(user).total}` : ''}
+                 <button type="button" class="wh-dream-edit" id="setDreamBtn" aria-label="Ubah target kampus & skor">Ubah</button></div>`
             : `<p class="wh-sub">Calon Mahasiswa Hebat! Lengkapi universitas impianmu agar sambutan ini menampilkan targetmu dan AI dapat memberi rekomendasi yang tepat.</p>
                <div class="wh-cta"><button class="btn btn-ghost btn-sm" id="setDreamBtn">🎯 Atur Universitas Impian</button></div>`}
           <div class="wh-chips">
@@ -79,6 +81,12 @@
       </div>
 
       ${Shared.motivationHtml('siswa')}
+
+      ${global.UtbkTarget ? `<div id="ovUtbk">${UtbkTarget.cardHtml(DB.getUser(user.id) || user, { compact: true, editable: true })}</div>` : ''}
+
+      ${global.SessionReviews ? `<div id="ovReviewPrompt">${SessionReviews.promptCardHtml(user)}</div>` : ''}
+
+      ${global.Tryout ? Tryout.studentCardHtml(user) : ''}
 
       <div class="card">
         <div class="card-header">
@@ -118,16 +126,16 @@
           ${pending.length ? '<button class="btn btn-sm btn-secondary" id="viewAllAsg">Lihat Semua</button>' : ''}
         </div>
         ${pending.length === 0 ? emptyState('Tidak ada tugas tertunda. Kerja bagus!') :
-          pending.sort((a, b) => a.dueDate - b.dueDate).slice(0, 5).map(a => {
+          pending.sort((a, b) => DB.assignmentDue(a, user.id) - DB.assignmentDue(b, user.id)).slice(0, 5).map(a => {
             const course = DB.getCourse(a.courseId);
-            const overdue = Date.now() > a.dueDate;
+            const closed = DB.assignmentClosed(a, user.id);
             return `<div class="list-item">
               <div class="flex-between">
                 <div class="title">${UI.esc(a.title)}</div>
-                <span class="badge ${overdue ? 'badge-warning' : 'badge-info'}">${overdue ? 'Terlambat' : 'Deadline'} ${UI.fmtDate(a.dueDate)}</span>
+                ${dueBadge(a, user.id)}
               </div>
               <div class="meta">${UI.esc(course ? course.title : '-')}</div>
-              <button class="btn btn-sm btn-primary mt-1" data-goto-asg="${a.id}">Kerjakan</button>
+              <button class="btn btn-sm ${closed ? 'btn-secondary' : 'btn-primary'} mt-1" data-goto-asg="${a.id}">${closed ? 'Lihat' : 'Kerjakan'}</button>
             </div>`;
           }).join('')}
       </div>
@@ -142,12 +150,20 @@
 
     StreakAPI.bindWidget(container);
     Verses.bindCard(container);
+    const rvBox = container.querySelector('#ovReviewPrompt');
+    if (rvBox) {
+      const paintRv = () => { rvBox.innerHTML = SessionReviews.promptCardHtml(user); SessionReviews.bind(rvBox, user, paintRv); };
+      SessionReviews.bind(rvBox, user, paintRv);
+    }
+    if (global.Tryout) Tryout.bindStudentCard(container);
     const viewAll = document.getElementById('viewAllAsg');
     if (viewAll) viewAll.addEventListener('click', () => Dashboard.navigate('assignments'));
     const goLb = document.getElementById('goLeaderboard');
     if (goLb) goLb.addEventListener('click', () => Dashboard.navigate('leaderboard'));
     const setDream = document.getElementById('setDreamBtn');
-    if (setDream) setDream.addEventListener('click', () => openDreamForm(user));
+    if (setDream) setDream.addEventListener('click', () => UtbkTarget.openForm(DB.getUser(user.id) || user, () => Dashboard.refreshSelf()));
+    const ovUt = document.getElementById('ovUtbk');
+    if (ovUt) UtbkTarget.bind(ovUt, user, () => Dashboard.refreshSelf());
     const goBrowse = document.getElementById('goBrowse');
     if (goBrowse) goBrowse.addEventListener('click', (e) => { e.preventDefault(); Dashboard.navigate('browse'); });
     container.querySelectorAll('[data-goto-asg]').forEach(b => b.addEventListener('click', () => {
@@ -160,48 +176,18 @@
   }
 
   /** Form cepat untuk mengatur universitas & jurusan impian (dipakai sambutan). */
-  function openDreamForm(user) {
-    const body = `
-      <div class="pw-gate" style="padding-bottom:10px;">
-        <span class="lock-ic">🎓</span>
-        <p class="muted small">Universitas impian akan tampil pada sambutan dashboard dan dipakai oleh AI PTN Predictor.</p>
-      </div>
-      <form id="dreamForm" class="form">
-        <div class="form-group"><label>Universitas Impian</label>
-          <input name="targetUniv" required value="${UI.esc(user.targetUniv || '')}" placeholder="mis. Universitas Indonesia" /></div>
-        <div class="form-group"><label>Jurusan Impian</label>
-          <input name="targetMajor" value="${UI.esc(user.targetMajor || '')}" placeholder="mis. Teknik Informatika" /></div>
-        <div class="flex-gap" style="justify-content:flex-end;">
-          <button type="button" class="btn btn-secondary" id="cancelBtn">Batal</button>
-          <button type="submit" class="btn btn-primary">Simpan Target</button>
-        </div>
-      </form>`;
-    UI.modal.open('Universitas Impian', body);
-    document.getElementById('cancelBtn').addEventListener('click', () => UI.modal.close());
-    document.getElementById('dreamForm').addEventListener('submit', (e) => {
-      e.preventDefault();
-      const fd = new FormData(e.target);
-      DB.updateUser(user.id, {
-        targetUniv: fd.get('targetUniv').trim(),
-        targetMajor: (fd.get('targetMajor') || '').trim()
-      });
-      UI.toast('Target kampus tersimpan. Semangat! 🎯');
-      UI.modal.close();
-      UI.reloadAfterSync(400);
-    });
-  }
-
   function courseCard(c, idx) {
-    const t = DB.getUser(c.teacherId);
+    const tutors = DB.courseTutorNames(c);
     const sid = global.Dashboard && Dashboard.currentUser ? Dashboard.currentUser.id : null;
     const matCount = sid ? DB.studentContent('material', sid, c.id).length : DB.getMaterialsByCourse(c.id).length;
     const asgCount = sid ? DB.studentContent('assignment', sid, c.id).length : DB.getAssignmentsByCourse(c.id).length;
     return `
       <div class="course-card">
-        <div class="course-banner ${UI.bannerClass(idx)}">${UI.esc((c.title || '?').slice(0, 1).toUpperCase())}</div>
+        <div class="course-banner ${UI.bannerClass(idx)}">${UI.esc(DB.courseMark(c))}</div>
         <div class="course-body">
           <h4>${UI.esc(c.title)}</h4>
-          <div class="meta">${UI.esc(c.category || 'Umum')} • ${UI.esc(t ? t.name : '-')}</div>
+          <div class="meta">${UI.esc(c.category || 'Umum')}</div>
+          <div class="course-tutors">Tutor: <strong>${UI.esc(tutors || 'belum ditentukan')}</strong></div>
           <p>${UI.esc(c.description)}</p>
         </div>
         <div class="course-footer">
@@ -243,7 +229,7 @@
         <div class="alert alert-info" style="margin-bottom:0;">
           🔐 <strong>Kelas berpassword.</strong> Penempatan kelas utama diatur oleh <strong>Admin</strong>.
           Di halaman ini Anda masih bisa bergabung sendiri, tetapi kelas bertanda <strong>Terkunci</strong>
-          memerlukan password dari admin atau guru pengajarnya.
+          memerlukan password dari admin atau tutor pengajarnya.
         </div>
       </div>
 
@@ -263,22 +249,23 @@
         !filter || c.title.toLowerCase().includes(filter) || (c.category || '').toLowerCase().includes(filter) || (c.description || '').toLowerCase().includes(filter));
       if (filtered.length === 0) { list.innerHTML = emptyState('Tidak ada kelas cocok.'); return; }
       list.innerHTML = `<div class="course-grid">${filtered.map((c, i) => {
-        const t = DB.getUser(c.teacherId);
+        const tutors = DB.courseTutorNames(c);
         const enrolled = DB.isEnrolled(c.id, user.id);
         const locked = DB.hasCoursePassword(c.id);
         return `<div class="course-card">
           <div class="course-banner ${UI.bannerClass(i)}">
-            ${UI.esc((c.title || '?').slice(0, 1).toUpperCase())}
+            ${UI.esc(DB.courseMark(c))}
             <span class="lock-chip">${locked ? '🔒 Terkunci' : '🔓 Terbuka'}</span>
           </div>
           <div class="course-body">
             <h4>${UI.esc(c.title)}</h4>
-            <div class="meta">${UI.esc(c.category || 'Umum')} • ${UI.esc(t ? t.name : '-')}</div>
+            <div class="meta">${UI.esc(c.category || 'Umum')}</div>
+            <div class="course-tutors">Tutor: <strong>${UI.esc(tutors || 'belum ditentukan')}</strong></div>
             <p>${UI.esc(c.description)}</p>
             ${locked && !enrolled ? '<div class="muted small">Butuh password kelas untuk bergabung.</div>' : ''}
           </div>
           <div class="course-footer">
-            <span>${DB.getEnrollmentsByCourse(c.id).length} siswa</span>
+            <span>${DB.getEnrollmentsByCourse(c.id).length} mentee</span>
             ${enrolled
               ? '<span class="badge badge-success">Sudah Bergabung</span>'
               : `<button class="btn btn-sm btn-primary" data-enroll="${c.id}">${locked ? '🔒 Masukkan Password' : 'Gabung'}</button>`}
@@ -291,17 +278,14 @@
         const course = DB.getCourse(courseId);
         if (!course) return;
         const join = () => {
-          DB.enroll(courseId, user.id);
+          DB.enroll(courseId, user.id, 'self');
           UI.toast(`Berhasil bergabung ke kelas ${course.title}. 🎉`);
           // Beritahu guru pengajar + orang tua siswa agar data tetap sinkron
-          if (course.teacherId) {
-            DB.addNotification({
-              userId: course.teacherId, type: 'kelas', icon: '👋',
-              title: 'Siswa baru bergabung',
-              body: `${user.name} bergabung ke kelas ${course.title}.`,
-              link: 'courses'
-            });
-          }
+          const tids = DB.courseTeacherIds(course);
+          if (tids.length) DB.notifyUsers(tids, {
+            type: 'kelas', icon: '👋', title: 'Mentee baru bergabung',
+            body: `${user.name} bergabung ke kelas ${course.title}.`, link: 'courses'
+          });
           DB.getParentsOfStudent(user.id).forEach(p => DB.addNotification({
             userId: p.id, type: 'kelas', icon: '📚',
             title: `${user.name} bergabung kelas baru`,
@@ -326,7 +310,7 @@
       currentCourseId = null;
       return renderMyCourses(container, user);
     }
-    const teacher = DB.getUser(course.teacherId);
+    const tutors = DB.courseTutorNames(course);
     const materials = DB.studentContent('material', user.id, course.id);
     const assignments = DB.studentContent('assignment', user.id, course.id);
 
@@ -337,7 +321,7 @@
       </div>
       <div class="card">
         <h3 class="mt-0">${UI.esc(course.title)}</h3>
-        <div class="muted small">${UI.esc(course.category || 'Umum')} • Guru: ${UI.esc(teacher ? teacher.name : '-')}</div>
+        <div class="muted small">${UI.esc(course.category || 'Umum')} • Tutor: <strong>${UI.esc(tutors || 'belum ditentukan')}</strong></div>
         <p class="mt-2">${UI.esc(course.description)}</p>
       </div>
 
@@ -372,20 +356,20 @@
       btn.classList.add('active');
       const tab = btn.dataset.tab;
       const el = document.getElementById('tabContent');
-      if (global.Whiteboard) Whiteboard.destroy();
+      if (global.WbHub) WbHub.destroy();
       if (tab === 'materials') renderCourseMaterials(el, course, user);
       else if (tab === 'modules') renderCourseModules(el, course, user);
       else if (tab === 'recordings') renderCourseRecordings(el, course, user);
       else if (tab === 'assignments') renderCourseAssignments(el, course, user);
       else if (tab === 'cbts') renderCourseCbts(el, course, user);
-      else if (tab === 'whiteboard') Whiteboard.mount({ container: el, course, user });
+      else if (tab === 'whiteboard') WbHub.render({ container: el, course, user });
       else if (tab === 'attendance') renderCourseAttendance(el, course, user);
     }));
     renderCourseMaterials(document.getElementById('tabContent'), course, user);
   }
 
   function renderCourseMaterials(el, course, user) {
-    const materials = DB.studentContent('material', user.id, course.id).slice().sort((a, b) => a.createdAt - b.createdAt);
+    const materials = DB.sortContent(DB.studentContent('material', user.id, course.id));
     el.innerHTML = `
       <div class="card">
         <div class="card-header"><h3>Materi Pembelajaran</h3></div>
@@ -396,39 +380,47 @@
       container: el.querySelector('#matSearch'),
       items: materials,
       placeholder: 'Cari judul atau isi materi…',
-      fields: m => [m.title, DataSearch.plain(m.content || ''), m.link, global.Topics && Topics.labelOf(m) ? Topics.labelOf(m).text : '', (DB.getUser(m.authorId || m.createdBy) || {}).name, UI.fmtDate(m.createdAt)],
-      sorts: [
-        { key: 'old', label: 'Urutan pertemuan', cmp: (a, b) => (a.createdAt || 0) - (b.createdAt || 0) },
-        { key: 'new', label: 'Terbaru', cmp: (a, b) => (b.createdAt || 0) - (a.createdAt || 0) }
-      ],
+      fields: m => [m.title, DataSearch.plain(m.content || ''), m.link, global.Topics && Topics.labelOf(m) ? Topics.labelOf(m).text : '', (DB.getUser(m.authorId || m.createdBy) || {}).name, UI.fmtDate(DB.contentWhen(m))],
+      sorts: ContentEditor.orderSorts(),
       pageSize: 10,
-      empty: 'Guru belum mengunggah materi.',
+      empty: 'Tutor belum mengunggah materi.',
       render: (rows, ctx) => rows.map(m => `
             <div class="list-item">
-              <div class="title">${ctx.highlight(m.title)}</div>
+              <div class="flex-between"><div class="title">${ctx.highlight(m.title)}</div>${ContentEditor.orderControlsHtml('material', m, materials, user, course)}</div>
               ${global.Topics ? Topics.chipsHtml(m) : ''}
-              <div class="meta">${credit(m, course)} • ${UI.fmtDate(m.createdAt)}</div>
+              <div class="meta">${credit(m, course)} • 🗓️ ${UI.fmtDateTime(DB.contentWhen(m))}</div>
               <div class="content rt-content">${RichText.render(m.content || '')}</div>
               ${m.link ? `<div class="mt-1"><a href="${UI.esc(m.link)}" target="_blank" rel="noopener">Buka tautan →</a></div>` : ''}
-              <div class="mt-1">${Arena.readButtonHtml(user, 'mat:' + m.id)}</div>
-            </div>`).join(''),
-      onPaint: (box) => Arena.bindReadButtons(box, user)
+            </div>`).join('')
     });
   }
 
+  /** "Batas 20 Des 23.59 WIB" (plus keterangan susulan milik mentee ini). */
+  function dueText(a, sid) {
+    const due = DB.assignmentDue(a, sid);
+    if (!due) return 'Tanpa batas';
+    const x = DB.assignmentExtension(a, sid);
+    return x && due > DB.assignmentBaseDue(a) ? `<span class="asg-susulan">Susulan sampai ${UI.esc(UI.fmtDateTime(due))}</span>` : `Batas ${UI.esc(UI.fmtDateTime(due))}`;
+  }
+  function dueBadge(a, sid) {
+    const closed = DB.assignmentClosed(a, sid);
+    const x = DB.assignmentExtension(a, sid);
+    return `<span class="badge ${closed ? 'badge-danger' : (x ? 'badge-warning' : 'badge-info')}">${closed ? 'Ditutup' : (x ? 'Susulan' : 'Batas')} ${UI.esc(UI.fmtDateTime(DB.assignmentDue(a, sid)))}</span>`;
+  }
+
   function renderCourseAssignments(el, course, user) {
-    const assignments = DB.studentContent('assignment', user.id, course.id).slice().sort((a, b) => a.dueDate - b.dueDate);
+    const assignments = DB.studentContent('assignment', user.id, course.id).slice().sort((a, b) => DB.assignmentDue(a, user.id) - DB.assignmentDue(b, user.id));
     el.innerHTML = `
       <div class="card">
         <div class="card-header"><h3>Daftar Tugas</h3></div>
         ${assignments.length === 0 ? emptyState('Belum ada tugas.') :
           assignments.map(a => {
             const sub = DB.getSubmissionByStudent(a.id, user.id);
-            const overdue = !sub && Date.now() > a.dueDate;
+            const closed = DB.assignmentClosed(a, user.id);
             let statusBadge = '<span class="badge badge-info">Belum Dikerjakan</span>';
             if (sub && sub.grade != null) statusBadge = `<span class="badge badge-success">Nilai: ${sub.grade}</span>`;
             else if (sub) statusBadge = '<span class="badge badge-warning">Menunggu Nilai</span>';
-            else if (overdue) statusBadge = '<span class="badge badge-warning">Terlambat</span>';
+            else if (closed) statusBadge = '<span class="badge badge-danger">Tidak mengumpulkan</span>';
             const qCount = (a.questionIds || []).length;
             return `
               <div class="list-item">
@@ -439,11 +431,11 @@
                     ${statusBadge}
                   </div>
                 </div>
-                <div class="meta">${credit(a, course)} • Deadline ${UI.fmtDate(a.dueDate)}</div>
+                <div class="meta">${credit(a, course)} • ${dueText(a, user.id)}</div>
                 <div class="content rt-content">${RichText.render(a.description || '')}</div>
                 ${sub ? `<div class="muted small">Dikirim ${UI.fmtDateTime(sub.submittedAt)}${sub.feedback ? ' • Feedback: ' + UI.esc(sub.feedback) : ''}</div>` : ''}
                 <div class="flex-gap mt-1">
-                  <button class="btn btn-sm btn-primary" data-submit="${a.id}">${sub ? 'Ubah Jawaban' : 'Kerjakan'}</button>
+                  <button class="btn btn-sm ${closed ? 'btn-secondary' : 'btn-primary'}" data-submit="${a.id}">${closed ? 'Lihat' : (sub ? 'Ubah Jawaban' : 'Kerjakan')}</button>
                 </div>
               </div>
             `;
@@ -451,6 +443,101 @@
       </div>
     `;
     el.querySelectorAll('[data-submit]').forEach(b => b.addEventListener('click', () => openSubmitForm(b.dataset.submit, user)));
+  }
+
+  /** "sisa 2 hari", "sisa 3 jam 10 menit", atau '' bila sudah lewat. */
+  function timeLeft(ms) {
+    if (ms <= 0) return '';
+    const m = Math.ceil(ms / 60000);
+    if (m >= 2880) return `sisa ${Math.floor(m / 1440)} hari`;
+    if (m >= 60) return `sisa ${Math.floor(m / 60)} jam ${m % 60} menit`;
+    return `sisa ${m} menit`;
+  }
+  function dueChipHtml(asg, sid) {
+    const due = DB.assignmentDue(asg, sid);
+    if (!due) return '<span class="asgw-due">Tanpa batas waktu</span>';
+    const left = due - Date.now();
+    const state = left <= 0 ? 'closed' : (left < 24 * 3600000 ? 'soon' : 'open');
+    const susulan = DB.assignmentExtension(asg, sid) && due > DB.assignmentBaseDue(asg);
+    return `<span class="asgw-due" data-state="${state}"><b>${susulan ? 'Susulan' : (left <= 0 ? 'Ditutup' : 'Batas')}</b> ${UI.esc(UI.fmtDateTime(due))}${left > 0 ? ` <em>${timeLeft(left)}</em>` : ''}</span>`;
+  }
+  function assignmentHeadHtml(asg, course, user, extra) {
+    return `
+      <header class="asgw-head">
+        <div class="asgw-title"><strong>${UI.esc(asg.title)}</strong><span class="muted small">${credit(asg, course)}${extra || ''}</span></div>
+        <div id="asgDue">${dueChipHtml(asg, user.id)}</div>
+      </header>
+      ${asg.description ? `<details class="asgw-instr" open><summary>Instruksi tugas</summary><div class="content rt-content">${RichText.render(asg.description)}</div></details>` : ''}`;
+  }
+  const draftKeyOf = (userId, assignmentId) => `lms_assignment_draft:${userId}:${assignmentId}`;
+  /**
+   * Draf di perangkat. Setelah dikirim, draf tetap disimpan sampai jawaban di server sama
+   * persis; bila server menolak (mis. sinyal baru kembali lewat batas), isinya tidak hilang.
+   */
+  function readDraft(userId, assignmentId, sub) {
+    const key = draftKeyOf(userId, assignmentId);
+    let d = null;
+    try { d = JSON.parse(localStorage.getItem(key) || 'null'); } catch (e) { d = null; }
+    if (!d) return null;
+    const same = sub && (d.answers && Object.keys(d.answers).length
+      ? JSON.stringify(d.answers) === JSON.stringify(sub.answers || {})
+      : String(d.content || '') === String(sub.content || ''));
+    if (same) { try { localStorage.removeItem(key); } catch (e) { /* noop */ } return null; }
+    // Draf yang belum pernah dikirim dan lebih lama dari jawaban terakhir sudah usang.
+    if (!d.sent && sub && d.savedAt <= (sub.submittedAt || 0)) return null;
+    return d;
+  }
+  const gradeBoxHtml = (sub) => (sub && sub.grade != null
+    ? `<div class="alert alert-info"><strong>Nilai: ${UI.esc(sub.grade)}</strong>${sub.feedback ? ' — ' + UI.esc(sub.feedback) : ''}</div>` : '');
+
+  /** Pengumpulan sudah ditutup: lihat jawaban sendiri, nilai, dan minta susulan. */
+  function openClosedAssignment(asg, sub, user) {
+    const course = DB.getCourse(asg.courseId);
+    const questions = asg.mode === 'soal' ? (asg.questionIds || []).map(id => DB.getQuestion(id)).filter(Boolean) : [];
+    const answers = (sub && sub.answers) || {};
+    const unsent = readDraft(user.id, asg.id, sub);
+    const key = `lms_susulan_ask:${user.id}:${asg.id}`;
+    const asked = Date.now() - (Number(localStorage.getItem(key)) || 0) < 12 * 3600000;
+    UI.modal.open(sub ? 'Jawaban Saya' : 'Tugas Ditutup', `
+      <div class="asgw">
+        ${assignmentHeadHtml(asg, course, user)}
+        <div class="asgw-closed" role="status">
+          <div><strong>Pengumpulan sudah ditutup.</strong>
+          <span>${sub ? `Jawabanmu dikirim ${UI.esc(UI.fmtDateTime(sub.submittedAt))}.` : 'Kamu belum mengumpulkan tugas ini.'} Hanya tutor yang dapat membuka susulan.</span></div>
+          <button type="button" class="btn btn-sm btn-secondary" id="askSusulan" ${asked ? 'disabled' : ''}>${asked ? 'Permintaan susulan terkirim' : 'Minta susulan'}</button>
+        </div>
+        <form class="asgw-ask" id="askForm" hidden>
+          <label for="askWhy">Kenapa kamu perlu susulan?</label>
+          <textarea id="askWhy" rows="3" maxlength="200" placeholder="mis. Sakit dan baru bisa mengerjakan hari ini"></textarea>
+          <button type="submit" class="btn btn-sm btn-primary">Kirim ke tutor</button>
+        </form>
+        ${gradeBoxHtml(sub)}
+        ${unsent && unsent.content && RichText.plain(unsent.content, 50).trim() ? `<div class="asgw-unsent"><strong>Ada draf di perangkat ini yang belum diterima server.</strong>
+          <span class="muted small">Tunjukkan ke tutor atau minta susulan; draf otomatis terisi lagi saat susulan dibuka.</span>
+          <div class="asgw-answer rt-content">${RichText.render(unsent.content)}</div></div>` : ''}
+        ${questions.length ? `<div class="asgw-readonly">${questions.map((q, i) => `
+          <div class="asg-q"><div class="asg-q-head"><span class="asg-q-n">${i + 1}</span><span class="badge badge-gray">${UI.esc(q.questionType || 'Pilihan Ganda')}</span></div>
+            <div class="asg-q-text rt-content">${RichText.render(q.text || '')}</div>
+            <fieldset class="asg-q-answer asgw-locked" disabled>${answerInputHtml(q, answers[q.id])}</fieldset>
+            ${QFlags.bar('b:' + q.id, { text: q.text, subject: q.subject, context: 'Tugas ' + asg.title, compact: true })}</div>`).join('')}</div>`
+          : (sub && sub.content ? `<h4 class="asgw-sub-h">Jawabanmu</h4><div class="asgw-answer rt-content">${RichText.render(sub.content)}</div>` : '')}
+      </div>`, { fullscreenToggle: true, fullKey: 'siswa-tugas' });
+    const ask = document.getElementById('askSusulan');
+    const form = document.getElementById('askForm');
+    ask.addEventListener('click', () => { form.hidden = false; document.getElementById('askWhy').focus(); });
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const why = document.getElementById('askWhy').value.replace(/[<>]/g, '').trim();
+      if (why.length < 5) { UI.toast('Tuliskan alasanmu (minimal 5 karakter).', 'error'); return; }
+      const ids = new Set([asg.createdBy].concat(course ? DB.courseTeacherIds(course) : []).filter(Boolean));
+      DB.notifyUsers([...ids], { type: 'tugas', icon: '🕘', title: `${user.name} meminta susulan`,
+        body: `${asg.title}${course ? ' (' + DB.courseTitle(course) + ')' : ''}: ${why.slice(0, 200)}`, link: 'grading' });
+      localStorage.setItem(key, String(Date.now()));
+      form.hidden = true;
+      ask.disabled = true;
+      ask.textContent = 'Permintaan susulan terkirim';
+      UI.toast('Permintaan susulan dikirim ke tutor.', 'success');
+    });
   }
 
   /**
@@ -463,62 +550,72 @@
     const asg = DB.getAssignment(assignmentId);
     if (!asg) { UI.toast('Tugas tidak ditemukan.', 'error'); return; }
     const sub = DB.getSubmissionByStudent(assignmentId, user.id);
+    if (DB.assignmentClosed(asg, user.id)) { openClosedAssignment(asg, sub, user); return; }
     const course = DB.getCourse(asg.courseId);
     const isSoal = asg.mode === 'soal' && (asg.questionIds || []).length;
-    const overdue = Date.now() > asg.dueDate;
 
-    const draftKey = `lms_assignment_draft:${user.id}:${assignmentId}`;
-    let savedDraft = null;
-    try { savedDraft = JSON.parse(localStorage.getItem(draftKey) || 'null'); } catch (e) { savedDraft = null; }
-    // Draft hanya dipulihkan bila lebih baru daripada submission terakhir.
-    if (savedDraft && sub && savedDraft.savedAt <= (sub.submittedAt || 0)) savedDraft = null;
+    const draftKey = draftKeyOf(user.id, assignmentId);
+    const savedDraft = readDraft(user.id, assignmentId, sub);
     const answers = Object.assign({}, (sub && sub.answers) || {}, (savedDraft && savedDraft.answers) || {});
     const questions = isSoal ? (asg.questionIds || []).map(id => DB.getQuestion(id)).filter(Boolean) : [];
     const initialContent = savedDraft && Object.prototype.hasOwnProperty.call(savedDraft, 'content')
       ? savedDraft.content : ((sub && sub.content) || '');
 
-    const header = `
-      <div class="alert ${overdue ? 'alert-error' : 'alert-info'}" style="margin-bottom:12px;">
-        <strong>${UI.esc(asg.title)}</strong>
-        <div class="small">${credit(asg, course)} • Batas ${UI.fmtDate(asg.dueDate)}${overdue ? ' — sudah lewat' : ''}
-          ${isSoal ? ` • ${questions.length} soal` : ''}</div>
-      </div>
-      <div class="content rt-content mb-2">${RichText.render(asg.description || '')}</div>`;
-
-    const body = isSoal ? `
-      ${header}
-      <form id="submitForm" class="form">
-        <div id="asgQuestions"></div>
-        ${sub && sub.grade != null ? `
-          <div class="alert alert-info"><strong>Nilai: ${sub.grade}</strong>${sub.feedback ? ' — ' + UI.esc(sub.feedback) : ''}</div>` : ''}
-        <div class="flex-gap" style="justify-content:space-between;">
-          <span class="muted small" id="asgDraftStatus">${savedDraft ? 'Draft dipulihkan • ' + UI.fmtRelative(savedDraft.savedAt) : 'Autosave aktif'}</span>
-          <div class="flex-gap">
-          <button type="button" class="btn btn-secondary" id="cancelBtn">Batal</button>
-          <button type="submit" class="btn btn-primary">${sub ? 'Perbarui' : 'Kirim'} Jawaban</button>
-          </div>
+    const footer = `
+      <div class="asgw-foot">
+        <span class="muted small">${isSoal ? '' : '<b id="asgWords">0</b> kata • '}<span id="asgDraftStatus">${savedDraft ? 'Draf dipulihkan • ' + UI.fmtRelative(savedDraft.savedAt) : 'Draf tersimpan otomatis'}</span></span>
+        <div class="flex-gap">
+          <button type="button" class="btn btn-secondary" id="cancelBtn">Simpan draf & tutup</button>
+          <button type="submit" class="btn btn-primary">${sub ? 'Perbarui jawaban' : 'Kirim jawaban'}</button>
         </div>
-      </form>` : `
-      ${header}
-      <form id="submitForm" class="form">
-        <div class="form-group">
-          <label>Jawaban Anda</label>
-          ${Editor.toolbarHtml('asgAnswer')}
-          <div id="asgAnswer" class="qe-editor" contenteditable="true"
-               data-ph="Tulis jawaban Anda di sini. Rumus, tabel, dan gambar tersedia di bilah alat.">${initialContent}</div>
-        </div>
-        ${sub && sub.grade != null ? `
-          <div class="alert alert-info"><strong>Nilai: ${sub.grade}</strong>${sub.feedback ? ' — ' + UI.esc(sub.feedback) : ''}</div>` : ''}
-        <div class="flex-gap" style="justify-content:space-between;">
-          <span class="muted small" id="asgDraftStatus">${savedDraft ? 'Draft dipulihkan • ' + UI.fmtRelative(savedDraft.savedAt) : 'Autosave aktif'}</span>
-          <div class="flex-gap">
-          <button type="button" class="btn btn-secondary" id="cancelBtn">Batal</button>
-          <button type="submit" class="btn btn-primary">${sub ? 'Perbarui' : 'Kirim'} Jawaban</button>
-          </div>
-        </div>
+      </div>`;
+    const body = `
+      <form id="submitForm" class="form asgw">
+        ${assignmentHeadHtml(asg, course, user, isSoal ? ` • ${questions.length} soal` : '')}
+        ${gradeBoxHtml(sub)}
+        ${isSoal ? '<div id="asgQuestions"></div>' : `
+        <div class="asgw-paper">
+          ${Editor.toolbarHtml('asgAnswer', { compact: true })}
+          <div id="asgAnswer" class="qe-editor asg-editor" contenteditable="true" role="textbox" aria-multiline="true" aria-label="Jawaban Anda" enterkeyhint="enter"
+               data-ph="Tulis jawabanmu di sini…">${initialContent}</div>
+        </div>`}
+        ${footer}
       </form>`;
 
-    UI.modal.open(sub ? 'Ubah Jawaban' : 'Kerjakan Tugas', body, { fullscreenToggle: true, fullKey: 'siswa-tugas' });
+    // Mode aman setara CBT (Pengaturan → Mode Aman): layar penuh, tanpa pindah tab, salin/tempel diblokir.
+    const gcfg = global.ExamGuard ? ExamGuard.settingsFor('assignments') : { on: false };
+    UI.modal.open(sub ? 'Ubah Jawaban' : 'Kerjakan Tugas', body, gcfg.on ? { fullscreenToggle: true, fullscreen: true } : { fullscreenToggle: true, fullKey: 'siswa-tugas' });
+    const formEl = document.getElementById('submitForm');
+    const vio = [];
+    let guard = null;
+    if (gcfg.on) {
+      guard = ExamGuard.start({
+        title: 'tugas', root: formEl, alive: () => UI.modal.isOpen() && document.getElementById('submitForm') === formEl, sec: gcfg.sec,
+        onViolation: (type) => vio.push({ at: Date.now(), type: String(type).slice(0, 120) }),
+        onLimit: (count) => {
+          const ids = new Set([asg.createdBy].concat(course ? DB.courseTeacherIds(course) : []).filter(Boolean));
+          DB.notifyUsers([...ids], { type: 'tugas', icon: '🚨', title: 'Pelanggaran saat mengerjakan tugas', body: `${user.name} mencatat ${count} pelanggaran pada tugas ${asg.title}.`, link: 'grading' });
+        }
+      });
+      formEl.querySelector('.asgw-head').insertAdjacentHTML('afterend', '<div class="asgw-guard"><span class="guard-chip">🛡 Mode aman</span> <span class="small">Pindah tab, menyalin soal, dan menempel teks dicatat dan dilaporkan ke tutor.</span></div>');
+    }
+    const endGuard = () => { if (guard) { guard.stop(); guard = null; } };
+
+    // Hitung mundur diperbarui berkala; saat batas lewat, pengumpulan dikunci.
+    const ticker = setInterval(() => {
+      const chip = document.getElementById('asgDue');
+      if (!formEl.isConnected || !chip) { clearInterval(ticker); return; }
+      const latest = DB.getAssignment(assignmentId) || asg;
+      chip.innerHTML = dueChipHtml(latest, user.id);
+      if (DB.assignmentClosed(latest, user.id)) {
+        clearInterval(ticker);
+        const btn = formEl.querySelector('button[type="submit"]');
+        btn.disabled = true;
+        btn.textContent = 'Batas sudah lewat';
+        saveDraft();
+        UI.toast('Batas pengumpulan sudah lewat. Draf tersimpan di perangkat ini; minta susulan ke tutor.', 'error');
+      }
+    }, 20000);
 
     let draftTimer = null;
     function saveDraft() {
@@ -530,21 +627,23 @@
         answers: isSoal ? answers : {},
         content: !isSoal && ed ? RichText.sanitize(ed.innerHTML) : ''
       };
+      const status = document.getElementById('asgDraftStatus');
       try {
         localStorage.setItem(draftKey, JSON.stringify(draft));
-        const status = document.getElementById('asgDraftStatus');
-        if (status) status.textContent = 'Draft tersimpan sekarang';
-      } catch (e) {
-        const status = document.getElementById('asgDraftStatus');
-        if (status) status.textContent = 'Draft gagal disimpan';
-      }
+        if (status) status.textContent = 'Draf tersimpan';
+      } catch (e) { if (status) status.textContent = 'Draf gagal disimpan (penyimpanan penuh)'; }
     }
     function scheduleDraft() {
       const status = document.getElementById('asgDraftStatus');
-      if (status) status.textContent = 'Menyimpan draft…';
+      if (status) status.textContent = 'Menyimpan draf…';
       if (draftTimer) clearTimeout(draftTimer);
       draftTimer = setTimeout(saveDraft, 1000);
     }
+    const countWords = () => {
+      const ed = document.getElementById('asgAnswer');
+      const el = document.getElementById('asgWords');
+      if (ed && el) el.textContent = (ed.innerText.trim().match(/\S+/g) || []).length;
+    };
 
     if (isSoal) {
       const box = document.getElementById('asgQuestions');
@@ -556,18 +655,25 @@
           </div>
           <div class="asg-q-text rt-content">${RichText.render(q.text || '')}</div>
           <div class="asg-q-answer">${answerInputHtml(q, answers[q.id])}</div>
+          ${QFlags.bar('b:' + q.id, { text: q.text, subject: q.subject, context: 'Tugas ' + asg.title, compact: true })}
         </div>`).join('');
       bindAnswerInputs(box, answers, scheduleDraft);
     } else {
       Editor.setHost(document.getElementById('genericModal'));
-      Editor.attach(document.getElementById('modalBody'), { onInput: scheduleDraft });
+      Editor.attach(document.getElementById('modalBody'), { onInput: () => { scheduleDraft(); countWords(); } });
+      countWords();
     }
 
     document.getElementById('cancelBtn').addEventListener('click', () => {
-      saveDraft(); Editor.setHost(null); UI.modal.close();
+      saveDraft(); clearInterval(ticker); endGuard(); Editor.setHost(null); UI.modal.close();
     });
-    document.getElementById('submitForm').addEventListener('submit', (e) => {
+    formEl.addEventListener('submit', (e) => {
       e.preventDefault();
+      if (DB.assignmentClosed(DB.getAssignment(assignmentId) || asg, user.id)) {
+        saveDraft();
+        UI.toast('Batas pengumpulan sudah lewat. Minta susulan ke tutor.', 'error');
+        return;
+      }
       let payload;
       if (isSoal) {
         const answered = questions.filter(q => {
@@ -577,6 +683,7 @@
           return true;
         }).length;
         if (!answered) { UI.toast('Jawab minimal satu soal sebelum mengirim.', 'error'); return; }
+        if (answered < questions.length && !UI.confirmDialog(`${questions.length - answered} soal belum dijawab. Tetap kirim?`)) return;
         // Skor otomatis untuk format objektif; esai tetap dinilai tutor
         let auto = 0, autoTotal = 0;
         questions.forEach(q => {
@@ -584,13 +691,7 @@
           if (g.auto) { autoTotal++; if (g.correct) auto++; }
         });
         const hasEssay = questions.some(q => (q.questionType || '') === 'Esai');
-        payload = {
-          answers,
-          content: '',
-          autoCorrect: auto,
-          autoTotal,
-          submittedAt: Date.now()
-        };
+        payload = { answers, content: '', autoCorrect: auto, autoTotal, submittedAt: Date.now() };
         // Bila seluruh soal objektif, nilai final bisa langsung ditetapkan
         if (!hasEssay && autoTotal) {
           payload.grade = Math.round((auto / autoTotal) * (asg.maxScore || 100));
@@ -603,10 +704,22 @@
         payload = { content, submittedAt: Date.now() };
       }
 
+      if (vio.length || (sub && sub.violations)) payload.violations = ((sub && sub.violations) || []).concat(vio).slice(0, 200);
+      clearInterval(ticker);
+      endGuard();
       if (sub) DB.updateSubmission(sub.id, AutoGrader.invalidateOnAnswerChange(sub, payload));
       else DB.addSubmission(Object.assign({ assignmentId, studentId: user.id }, payload));
-      try { localStorage.removeItem(draftKey); } catch (e) {}
+      // Antrean kirim langsung ditulis ke perangkat; bila offline terkirim otomatis saat sinyal kembali.
+      if (global.Sync && Sync.saveNow) Sync.saveNow();
+      const offline = !!(global.SafeSave && !SafeSave.net().online);
       if (draftTimer) clearTimeout(draftTimer);
+      // Mode server: draf dipertahankan sampai server menerima (dibersihkan readDraft).
+      try {
+        if (global.Sync && Sync.isServer && Sync.isServer()) {
+          localStorage.setItem(draftKey, JSON.stringify({ assignmentId, studentId: user.id, savedAt: Date.now(), sent: true,
+            answers: isSoal ? answers : {}, content: payload.content || '' }));
+        } else localStorage.removeItem(draftKey);
+      } catch (err) { /* penyimpanan penuh */ }
 
       // Notifikasi ke tutor PEMBUAT tugas (bukan sembarang tutor kelas)
       const ownerId = (asg.createdBy) || (course && DB.courseTeacherIds(course)[0]);
@@ -624,14 +737,11 @@
         body: `${asg.title}${course ? ' • ' + DB.courseTitle(course) : ''}.`,
         link: 'anak-tugas'
       }));
-      UI.toast(payload.grade != null
-        ? `Jawaban terkirim. Nilai otomatis: ${payload.grade}. 🚀`
-        : 'Jawaban terkirim. 🚀', 'success');
+      UI.toast(offline ? 'Sinyal sedang putus. Jawaban tersimpan di perangkat ini dan terkirim otomatis saat sinyal kembali.'
+        : payload.grade != null ? `Jawaban terkirim. Nilai otomatis: ${payload.grade}. 🚀` : 'Jawaban terkirim. 🚀', offline ? 'info' : 'success');
       Editor.setHost(null);
       UI.modal.close();
-      const currentKey = (document.querySelector('.side-nav a.active') || {}).dataset
-        ? document.querySelector('.side-nav a.active').dataset.key : 'assignments';
-      Dashboard.navigate(currentKey || 'assignments');
+      Dashboard.refresh();
     });
   }
 
@@ -803,7 +913,7 @@
   function renderAssignments(container, user) {
     const enrolled = DB.visibleCoursesForStudent(user.id).map(c => c.id);
     const allAsg = DB.studentContent('assignment', user.id)
-      .slice().sort((a, b) => a.dueDate - b.dueDate);
+      .slice().sort((a, b) => DB.assignmentDue(a, user.id) - DB.assignmentDue(b, user.id));
     container.innerHTML = `
       <div class="card">
         <div class="card-header"><h3>Semua Tugas (${allAsg.length})</h3></div>
@@ -814,7 +924,7 @@
       const sub = DB.getSubmissionByStudent(a.id, user.id);
       if (sub && sub.grade != null) return 'graded';
       if (sub) return 'waiting';
-      return Date.now() > a.dueDate ? 'late' : 'todo';
+      return DB.assignmentClosed(a, user.id) ? 'late' : 'todo';
     };
     const courses = enrolled.map(id => DB.getCourse(id)).filter(Boolean);
     DataSearch.mount({
@@ -822,17 +932,17 @@
       items: allAsg,
       stateKey: 'siswa-asg-' + user.id,
       placeholder: 'Cari judul tugas, isi soal, kelas, atau subtest…',
-      fields: a => { const c = DB.getCourse(a.courseId); return [a.title, DataSearch.plain(a.description || a.instructions || ''), c ? DB.courseTitle(c) : '', c ? c.subtest : '', UI.fmtDate(a.dueDate)]; },
+      fields: a => { const c = DB.getCourse(a.courseId); return [a.title, DataSearch.plain(a.description || a.instructions || ''), c ? DB.courseTitle(c) : '', c ? c.subtest : '', UI.fmtDate(DB.assignmentDue(a, user.id))]; },
       filters: [
         { key: 'state', label: 'Semua status', get: stateOf, options: [
-          { value: 'todo', label: 'Belum dikerjakan' }, { value: 'late', label: 'Lewat deadline' },
+          { value: 'todo', label: 'Belum dikerjakan' }, { value: 'late', label: 'Lewat batas' },
           { value: 'waiting', label: 'Menunggu nilai' }, { value: 'graded', label: 'Sudah dinilai' }] },
         { key: 'course', label: 'Semua kelas', get: a => a.courseId, options: courses.map(c => ({ value: c.id, label: DB.courseTitle(c) })) }
       ],
-      dateRange: a => DB.ymdOf(a.dueDate),
+      dateRange: a => DB.ymdOf(DB.assignmentDue(a, user.id)),
       sorts: [
-        { key: 'due', label: 'Deadline terdekat', cmp: (a, b) => a.dueDate - b.dueDate },
-        { key: 'due-desc', label: 'Deadline terjauh', cmp: (a, b) => b.dueDate - a.dueDate },
+        { key: 'due', label: 'Deadline terdekat', cmp: (a, b) => DB.assignmentDue(a, user.id) - DB.assignmentDue(b, user.id) },
+        { key: 'due-desc', label: 'Deadline terjauh', cmp: (a, b) => DB.assignmentDue(b, user.id) - DB.assignmentDue(a, user.id) },
         { key: 'title', label: 'Judul A–Z', cmp: (a, b) => a.title.localeCompare(b.title) }
       ],
       pageSize: 15,
@@ -843,17 +953,17 @@
             ${rows.map(a => {
               const c = DB.getCourse(a.courseId);
               const sub = DB.getSubmissionByStudent(a.id, user.id);
-              const overdue = !sub && Date.now() > a.dueDate;
+              const closed = DB.assignmentClosed(a, user.id);
               let status = '<span class="badge badge-info">Belum</span>';
               if (sub && sub.grade != null) status = `<span class="badge badge-success">Nilai ${sub.grade}</span>`;
               else if (sub) status = '<span class="badge badge-warning">Menunggu Nilai</span>';
-              else if (overdue) status = '<span class="badge badge-warning">Terlambat</span>';
+              else if (closed) status = '<span class="badge badge-danger">Tidak mengumpulkan</span>';
               return `<tr>
                 <td><strong>${ctx.highlight(a.title)}</strong></td>
                 <td>${ctx.highlight(c ? DB.courseTitle(c) : '-')}</td>
-                <td>${UI.fmtDate(a.dueDate)}</td>
+                <td>${dueText(a, user.id)}</td>
                 <td>${status}</td>
-                <td><button class="btn btn-sm btn-primary" data-submit="${a.id}">${sub ? 'Lihat/Ubah' : 'Kerjakan'}</button></td>
+                <td><button class="btn btn-sm ${closed ? 'btn-secondary' : 'btn-primary'}" data-submit="${a.id}">${closed ? 'Lihat' : (sub ? 'Lihat/Ubah' : 'Kerjakan')}</button></td>
               </tr>`;
             }).join('')}
           </tbody>
@@ -945,19 +1055,29 @@
               <input name="phone" value="${UI.esc(user.phone || '')}" placeholder="08xxxxxxxxxx" /></div>
           </div>
           <div class="form-row">
-            <div class="form-group"><label>Kelas</label>
-              <input name="kelas" value="${UI.esc(user.kelas || '')}" /></div>
+            <div class="form-group"><label>Kelas Utama</label>
+              <input value="${UI.esc(user.kelas || 'Belum ditempatkan')}" readonly aria-describedby="pfKelasHint" />
+              <div class="muted small" id="pfKelasHint">Ditentukan admin. ${DB.studentSubtests(DB.getUser(user.id)).length
+                ? `Subtest yang diikuti: ${UI.esc(DB.studentSubtests(DB.getUser(user.id)).map(n => (DB.subtestByName(n) || {}).short || n).join(', '))}.`
+                : 'Kelas subtest mengikuti kelas utama secara otomatis.'}</div></div>
             <div class="form-group"><label>🎓 Universitas Impian</label>
-              <input name="targetUniv" value="${UI.esc(user.targetUniv || '')}" placeholder="mis. Universitas Indonesia" /></div>
+              <input name="targetUniv" maxlength="120" value="${UI.esc(user.targetUniv || '')}" placeholder="Ketik nama atau singkatan, mis. UI" /></div>
           </div>
-          <div class="form-group"><label>Jurusan Impian</label>
-            <input name="targetMajor" value="${UI.esc(user.targetMajor || '')}" placeholder="mis. Teknik Informatika" /></div>
+          <div class="form-row">
+            <div class="form-group"><label>Jurusan Impian</label>
+              <input name="targetMajor" maxlength="120" value="${UI.esc(user.targetMajor || '')}" placeholder="mis. Teknik Informatika" /></div>
+            <div class="form-group"><label>Status Pendidikan</label>
+              <input value="${UI.esc(DB.eduStatusLabel(DB.getUser(user.id)?.eduStatus))}" readonly aria-describedby="pfEduHint" />
+              <div class="muted small" id="pfEduHint">Ditentukan admin. ${UI.esc(DB.absenceRuleText(DB.getUser(user.id)?.eduStatus))}</div></div>
+          </div>
           ${ProfileFields.profileExtraFields(DB.getUser(user.id))}
           <div class="form-group"><label>Password Baru (kosongkan jika tidak diubah)</label>
             <input name="password" type="password" minlength="6" /></div>
           <button class="btn btn-primary" type="submit">Simpan Perubahan</button>
         </form>
       </div>
+
+      ${global.UtbkTarget ? `<div id="pfUtbk">${UtbkTarget.cardHtml(DB.getUser(user.id) || user, { editable: true })}</div>` : ''}
 
       <div class="card">
         <div class="card-header">${UI.secHead('👨‍👩‍👦', 'Orang Tua / Wali Terhubung', 'Akun yang dapat memantau perkembangan belajar Anda')}</div>
@@ -975,6 +1095,10 @@
       </div>
     `;
     const photoField = ProfileFields.bindPhotoField(document.getElementById('profileForm'), DB.getUser(user.id));
+    const pfForm = document.getElementById('profileForm');
+    if (global.PtnPicker) PtnPicker.attach(pfForm.querySelector('[name="targetUniv"]'), { majorInput: pfForm.querySelector('[name="targetMajor"]') });
+    const pfUt = document.getElementById('pfUtbk');
+    if (pfUt) UtbkTarget.bind(pfUt, user, () => renderProfile(container, DB.getUser(user.id) || user));
     document.getElementById('profileForm').addEventListener('submit', (e) => {
       e.preventDefault();
       const fd = new FormData(e.target);
@@ -985,7 +1109,6 @@
         name: fd.get('name').trim(),
         email: fd.get('email').trim(),
         phone: (fd.get('phone') || '').trim(),
-        kelas: fd.get('kelas').trim(),
         targetUniv: (fd.get('targetUniv') || '').trim(),
         targetMajor: (fd.get('targetMajor') || '').trim()
       };
@@ -996,7 +1119,7 @@
       if (pw) patch.password = pw;
       DB.updateUser(user.id, patch);
       UI.toast('Profil diperbarui.');
-      UI.reloadAfterSync(500);
+      Dashboard.refreshSelf();
     });
   }
 
@@ -1006,16 +1129,16 @@
 
   /* ========== Course detail extra tabs ========== */
   function renderCourseModules(el, course, user) {
-    const modules = DB.studentContent('module', user.id, course.id);
+    const modules = DB.sortContent(DB.studentContent('module', user.id, course.id));
     el.innerHTML = `
       <div class="card">
         <div class="card-header"><h3>Modul Pembelajaran</h3></div>
         ${modules.length === 0 ? emptyState('Belum ada modul.') : modules.map(m => `
           <div class="module-card">
             <div class="module-head">
-              <h4>${UI.esc(m.title)}</h4>
+              <div class="flex-between"><h4>${UI.esc(m.title)}</h4>${ContentEditor.orderControlsHtml('module', m, modules, user, course)}</div>
               ${global.Topics ? Topics.chipsHtml(m) : ''}
-              <div class="meta">${credit(m, course)} • ${UI.esc(m.description || '')} • ${(m.sections || []).length} bagian</div>
+              <div class="meta">${credit(m, course)} • ${UI.esc(m.description || '')} • ${(m.sections || []).length} bagian • 🗓️ ${UI.fmtDateTime(DB.contentWhen(m))}</div>
             </div>
             <div class="module-body">
               ${(m.sections || []).map(s => `
@@ -1024,16 +1147,14 @@
                   <div class="module-section-content rt-content">${RichText.render(s.content || '')}</div>
                 </div>`).join('') || '<div class="module-section muted">Belum ada bagian.</div>'}
               ${m.link ? `<div class="module-section"><a href="${UI.esc(m.link)}" target="_blank" rel="noopener">Buka tautan modul →</a></div>` : ''}
-              <div class="module-section">${Arena.readButtonHtml(user, 'mod:' + m.id)}</div>
             </div>
           </div>`).join('')}
       </div>
     `;
-    Arena.bindReadButtons(el, user);
   }
 
   function renderCourseRecordings(el, course, user) {
-    const recs = DB.studentContent('recording', user.id, course.id).slice().sort((a, b) => b.recordedAt - a.recordedAt);
+    const recs = DB.sortContent(DB.studentContent('recording', user.id, course.id));
     el.innerHTML = `
       <div class="card">
         <div class="card-header"><h3>Rekaman Kelas</h3></div>
@@ -1041,9 +1162,9 @@
           <div class="list-item">
             <div class="flex-between">
               <div class="title">${UI.esc(r.title)}</div>
-              <span class="muted small">${UI.fmtDate(r.recordedAt)} • ${UI.fmtDuration(r.duration)}</span>
+              ${ContentEditor.orderControlsHtml('recording', r, recs, user, course)}
             </div>
-            <div class="meta">${credit(r, course)}</div>
+            <div class="meta">${credit(r, course)} • 🗓️ ${UI.fmtDateTime(DB.contentWhen(r))} • ${UI.fmtDuration(r.duration)}</div>
             ${Shared.videoEmbedHtml(r.url)}
             ${r.notes ? `<div class="content rt-content">${RichText.render(r.notes)}</div>` : ''}
           </div>`).join('')}
@@ -1070,16 +1191,17 @@
     const inClass = !!(opts && opts.inClass);
     const attempt = DB.getCbtAttemptByStudent(c.id, user.id);
     const now = Date.now();
-    const before = now < c.startAt;
-    const after = now > c.endAt;
+    // Jadwal efektif: ujian susulan / tambahan waktu memperluas jadwal untuk mentee ini.
+    const win = DB.cbtWindowFor(c, user.id);
+    const before = now < win.startAt;
+    const after = now > win.endAt;
     const done = attempt && attempt.submittedAt;
-    const sections = DB.cbtSections(c);
-    const qCount = DB.cbtQuestionIds(c).length;
+    const plan = DB.cbtPlan(c, attempt);
     const sec = c.security || {};
 
     let badge = '<span class="badge badge-info">Tersedia</span>';
     let btn = `<button class="btn btn-sm btn-primary" data-start="${c.id}">Mulai Ujian</button>`;
-    if (before) { badge = `<span class="badge badge-gray">Belum Dibuka (${UI.fmtDateTime(c.startAt)})</span>`; btn = '<button class="btn btn-sm btn-secondary" disabled>Belum Dibuka</button>'; }
+    if (before) { badge = `<span class="badge badge-gray">Belum Dibuka (${UI.fmtDateTime(win.startAt)})</span>`; btn = '<button class="btn btn-sm btn-secondary" disabled>Belum Dibuka</button>'; }
     else if (done) {
       const doneAttempt = global.Scoring ? Scoring.ensureFresh(attempt) : attempt;
       badge = `<span class="badge badge-success">Skor: ${UI.esc(global.Scoring && doneAttempt.scoring
@@ -1105,14 +1227,15 @@
       <div class="meta">
         ${inClass ? `${credit(c, DB.getCourse(c.courseId))} • ` : ''}
         ${c.subtestMode === 'full' ? '<span class="badge badge-warning">Gabungan 7 Subtest</span> ' : ''}
-        ${qCount} soal • ${sections.length} bagian • ${c.durationMinutes} menit •
+        ${plan.questions} soal • ${plan.parts} bagian • ${c.durationMinutes} menit •
         ${UI.fmtDateTime(c.startAt)} s.d. ${UI.fmtDateTime(c.endAt)}
       </div>
+      ${win.ext && !done ? `<div class="cbt-ext-note">${win.ext.kind === 'susulan' ? '🗓️ Ujian susulan untukmu' : `⏱️ Tambahan waktu ${Number(win.ext.minutes) || 0} menit`}: ${UI.fmtDateTime(win.startAt)} s.d. ${UI.fmtDateTime(win.endAt)}</div>` : ''}
       ${c.description ? `<div class="content">${UI.esc(c.description)}</div>` : ''}
-      ${sections.length > 1 ? `<div class="exam-secbar" style="margin:8px 0;">
-        ${sections.map((s, i) => {
-          const st = DB.subtestByName(s.subtest);
-          return `<span class="esb">${i + 1}. ${st ? st.icon : '📘'} ${UI.esc(st ? st.short : s.subtest)}</span>`;
+      ${plan.parts > 1 ? `<div class="exam-secbar" style="margin:8px 0;">
+        ${plan.items.map((it, i) => {
+          const st = DB.subtestByName(it.section.subtest);
+          return `<span class="esb">${i + 1}. ${st ? st.icon : '📘'} ${UI.esc(st ? st.short : it.section.subtest)}</span>`;
         }).join('')}
       </div>` : ''}
       ${secBadges.length ? `<div class="flex-gap" style="margin-bottom:8px;">
@@ -1161,10 +1284,7 @@
       fields: m => { const c = DB.getCourse(m.courseId);
         return [m.title, c ? DB.courseTitle(c) : '', c ? c.subtest : '', (m.sections || []).map(x => x.title + ' ' + DataSearch.plain(x.content || ''))]; },
       filters: [{ key: 'course', label: 'Semua kelas', get: m => m.courseId, options: courses.map(c => ({ value: c.id, label: DB.courseTitle(c) })) }],
-      sorts: [
-        { key: 'new', label: 'Terbaru', cmp: (a, b) => (b.createdAt || 0) - (a.createdAt || 0) },
-        { key: 'title', label: 'Judul A–Z', cmp: (a, b) => a.title.localeCompare(b.title) }
-      ],
+      sorts: ContentEditor.courseOrderSorts(),
       pageSize: 8,
       empty: 'Belum ada modul.',
       render: (rows, ctx) => rows.map(m => {
@@ -1174,7 +1294,7 @@
             <div class="module-head">
               <h4>${ctx.highlight(m.title)}</h4>
               ${global.Topics ? Topics.chipsHtml(m) : ''}
-              <div class="meta">${UI.esc(c ? DB.courseTitle(c) : '-')} • ${credit(m, c)} • ${(m.sections || []).length} bagian</div>
+              <div class="meta">${UI.esc(c ? DB.courseTitle(c) : '-')} • ${credit(m, c)} • ${(m.sections || []).length} bagian • 🗓️ ${UI.fmtDateTime(DB.contentWhen(m))}</div>
             </div>
             <div class="module-body">
               ${(m.sections || []).map(x => `
@@ -1192,7 +1312,7 @@
   function renderRekamanSection(container, user) {
     const enrolled = DB.getEnrollmentsByStudent(user.id).map(e => e.courseId);
     const courses = enrolled.map(cid => DB.getCourse(cid)).filter(Boolean);
-    const recs = DB.studentContent('recording', user.id).sort((a, b) => b.recordedAt - a.recordedAt);
+    const recs = DB.studentContent('recording', user.id).sort(ContentEditor.courseOrderSorts()[0].cmp);
     container.innerHTML = `
       <div class="card">
         <div class="card-header">
@@ -1214,7 +1334,7 @@
         return `<div class="list-item">
           <div class="flex-between">
             <div class="title">${UI.esc(r.title)}</div>
-            <span class="muted small">${UI.esc(c ? c.title : '-')} • ${UI.fmtDate(r.recordedAt)}</span>
+            <span class="muted small">${UI.esc(c ? DB.courseTitle(c) : '-')} • ${UI.fmtDateTime(DB.contentWhen(r))}</span>
           </div>
           ${Shared.videoEmbedHtml(r.url)}
           ${r.notes ? `<div class="content">${UI.esc(r.notes)}</div>` : ''}
@@ -1247,7 +1367,7 @@
       </div>
     `;
     const now = Date.now();
-    const stateOf = (c) => doneIds.has(c.id) ? 'done' : (c.endAt < now ? 'missed' : (c.startAt <= now ? 'live' : 'upcoming'));
+    const stateOf = (c) => { const w = DB.cbtWindowFor(c, user.id); return doneIds.has(c.id) ? 'done' : (w.endAt < now ? 'missed' : (w.startAt <= now ? 'live' : 'upcoming')); };
     DataSearch.mount({
       container: container.querySelector('#cbtSearch'),
       items: cbts,
@@ -1277,7 +1397,7 @@
   function renderPaymentsSection(container, user) {
     const payments = DB.getPaymentsByStudent(user.id).slice().sort((a, b) => b.createdAt - a.createdAt);
     const paid = payments.filter(p => p.status === 'lunas').reduce((s, p) => s + (p.amount || 0), 0);
-    const pending = payments.filter(p => p.status !== 'lunas').reduce((s, p) => s + (p.amount || 0), 0);
+    const pending = payments.filter(p => p.status !== 'lunas' && p.status !== 'dibatalkan').reduce((s, p) => s + (p.amount || 0), 0);
 
     container.innerHTML = `
       <div class="finance-summary">
@@ -1313,11 +1433,13 @@
       pageSize: 15,
       empty: 'Belum ada pembayaran.',
       render: (rows, ctx) => `<div class="table-wrap"><table class="table">
-          <thead><tr><th>Tanggal</th><th>Kelas/Keterangan</th><th>Jumlah</th><th>Metode</th><th>Status</th><th>Catatan</th></tr></thead>
+          <thead><tr><th>Tanggal</th><th>Jenis</th><th>Kelas/Keterangan</th><th>Jumlah</th><th>Metode</th><th>Status</th><th>Catatan</th></tr></thead>
           <tbody>${rows.map(p => {
             const c = p.courseId ? DB.getCourse(p.courseId) : null;
+            const k = DB.paymentKindMeta(DB.paymentKind(p));
             return `<tr>
               <td>${UI.fmtDate(p.paidAt || p.createdAt)}</td>
+              <td>${UI.esc(k.icon + ' ' + k.label)}${p.fineReason ? `<div class="muted small">${ctx.highlight(p.fineReason)}</div>` : ''}</td>
               <td>${ctx.highlight(c ? DB.courseTitle(c) : 'Umum')}</td>
               <td><strong>${UI.fmtRp(p.amount)}</strong></td>
               <td>${ctx.highlight(p.method || '-')}</td>

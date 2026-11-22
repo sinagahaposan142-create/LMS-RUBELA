@@ -109,7 +109,6 @@
   /* ===== Status modul ===== */
   let activeEditable = null;   // editor terakhir yang difokuskan
   let savedRange = null;       // posisi kursor terakhir di dalam editor
-  let dialogHost = null;       // hanya untuk kompatibilitas Editor.setHost()
 
   function esc(s) { return global.UI ? UI.esc(s) : String(s == null ? '' : s); }
   function toast(msg, kind) { if (global.UI) UI.toast(msg, kind); }
@@ -119,7 +118,7 @@
    * dipasang di <body> dengan posisi fixed (lihat openSubDialog), sehingga
    * host tidak lagi menentukan letak dialog.
    */
-  function setHost(el) { dialogHost = el || null; }
+  function setHost() { /* tidak dipakai lagi */ }
 
   /* =====================================================================
    * 1. Seleksi & penyisipan — inti perbaikan bug "tabel tidak bisa dibuat"
@@ -648,9 +647,11 @@
       `<button type="button" class="rte-swatch" data-${attr}="${c}" title="${esc(c)}"
          style="background:${c === 'transparent' ? 'repeating-conic-gradient(#ccc 0% 25%, #fff 0% 50%) 50%/8px 8px' : c};"></button>`).join('');
 
+    // Ringkas: hanya alat inti tampil; sisanya muncul setelah "Alat lainnya" ditekan.
+    const core = o.compact ? ' rte-core' : '';
     return `
-      <div class="rte-toolbar" data-for="${idPrefix}">
-        <div class="rte-group">
+      <div class="rte-toolbar${o.compact ? ' rte-compact' : ''}" data-for="${idPrefix}">
+        <div class="rte-group${core}">
           ${btn('undo', '↶', 'Batalkan (Ctrl+Z)')}
           ${btn('redo', '↷', 'Ulangi (Ctrl+Y)')}
         </div>
@@ -672,7 +673,7 @@
           </select>
         </div>
 
-        <div class="rte-group">
+        <div class="rte-group${core}">
           ${btn('bold', '<b>B</b>', 'Tebal (Ctrl+B)')}
           ${btn('italic', '<i>I</i>', 'Miring (Ctrl+I)')}
           ${btn('underline', '<u>U</u>', 'Garis bawah (Ctrl+U)')}
@@ -696,7 +697,7 @@
           </div>
         </div>
 
-        <div class="rte-group">
+        <div class="rte-group${core}">
           ${btn('insertUnorderedList', '•', 'Daftar poin')}
           ${btn('insertOrderedList', '1.', 'Daftar bernomor')}
           ${ins('checklist', '☑', 'Daftar centang')}
@@ -764,6 +765,7 @@
         ${o.noAi ? '' : `<div class="rte-group">
           ${ins('ai', '🤖 AI', 'Tulis atau rapikan isi dengan bantuan AI')}
         </div>`}
+        ${o.compact ? '<button type="button" class="rte-btn rte-more" data-rte-more aria-expanded="false">Alat lainnya <span aria-hidden="true">⌄</span></button>' : ''}
       </div>`;
   }
 
@@ -1026,7 +1028,7 @@
           <strong>${esc(title)}</strong>
           <button type="button" class="icon-btn" data-close aria-label="Tutup">&times;</button>
         </header>
-        <div class="qe-dialog-body">${bodyHtml}</div>
+        <div class="qe-dialog-body form no-anim">${bodyHtml}</div>
       </div>`;
     // Selalu di <body>: leluhur ber-transform/backdrop-filter tidak lagi menjebak posisi fixed.
     document.body.appendChild(back);
@@ -1397,6 +1399,12 @@
       const useTarget = () => { if (targetEl) rememberEditable(targetEl); };
 
       bar.querySelectorAll('.rte-btn').forEach(b => b.addEventListener('click', () => {
+        if (b.hasAttribute('data-rte-more')) {
+          const open = bar.classList.toggle('is-open');
+          b.setAttribute('aria-expanded', String(open));
+          b.innerHTML = open ? 'Sembunyikan <span aria-hidden="true">⌃</span>' : 'Alat lainnya <span aria-hidden="true">⌄</span>';
+          return;
+        }
         if (b.dataset.pop) return;              // ditangani terpisah
         useTarget();
         if (b.dataset.cmd) { execCmd(b.dataset.cmd, b.dataset.arg); syncToolbars(root); return; }

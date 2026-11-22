@@ -92,12 +92,10 @@
     const i = list.findIndex(c => c.id === out.id);
     if (i >= 0) list[i] = out; else list.push(out);
     save(K.campus, list);
-    log('ptn.campus', `${i >= 0 ? 'Mengubah' : 'Menambah'} kampus "${name}"`, out.id);
     return out;
   }
   function deleteCampus(id, actor) {
     guard(actor);
-    const c = campus(id);
     save(K.campus, load(K.campus).filter(x => x.id !== id));
     save(K.faculty, load(K.faculty).filter(f => f.campusId !== id));
     const gone = new Set(load(K.major).filter(m => m.campusId === id).map(m => m.id));
@@ -106,7 +104,6 @@
     const evs = load(K.event);
     if (evs.some(e => e.campusId === id)) save(K.event, evs.map(e => (e.campusId === id ? Object.assign({}, e, { campusId: null }) : e)));
     dropChoices(gone);
-    if (c) log('ptn.campus.delete', `Menghapus kampus "${c.name}" beserta ${gone.size} jurusan`, id);
   }
   function saveFaculty(rec, actor) {
     guard(actor);
@@ -248,22 +245,9 @@
       .slice(0, limit || 5);
   }
   /** Rata-rata skor IRT (200–800) per subtest dari 3 tryout LMS terakhir. */
+  /** Rata-rata skor tryout LMS per subtest (lihat DB.tryoutSubtestScores). */
   function tryoutScores(studentId) {
-    if (!global.DB) return { scores: {}, attempts: 0 };
-    const nameToCode = {};
-    (DB.SUBTESTS || []).forEach(s => { nameToCode[s.name] = s.code; });
-    const attempts = DB.getCbtAttempts().filter(a => a.studentId === studentId && a.submittedAt && a.scoring && Array.isArray(a.scoring.sections))
-      .sort((a, b) => b.submittedAt - a.submittedAt);
-    const bucket = {};
-    attempts.forEach(a => a.scoring.sections.forEach(s => {
-      const code = nameToCode[s.subtest];
-      if (!code || s.scaled200_800 == null) return;
-      bucket[code] = bucket[code] || [];
-      if (bucket[code].length < 3) bucket[code].push(Number(s.scaled200_800));
-    }));
-    const scores = {};
-    Object.keys(bucket).forEach(code => { scores[code] = Math.round(bucket[code].reduce((x, y) => x + y, 0) / bucket[code].length); });
-    return { scores, attempts: attempts.length };
+    return global.DB ? DB.tryoutSubtestScores(studentId) : { scores: {}, attempts: 0 };
   }
 
   /* ============================ rencana pengguna ============================ */
@@ -313,18 +297,15 @@
     const i = list.findIndex(e => e.id === out.id);
     if (i >= 0) list[i] = out; else list.push(out);
     save(K.event, list);
-    log('admission.save', `${i >= 0 ? 'Mengubah' : 'Menambah'} jadwal seleksi "${title}"`, out.id);
     return out;
   }
   function deleteEvent(id, actor) {
     guard(actor);
-    const e = event(id);
     save(K.event, load(K.event).filter(x => x.id !== id));
     const plans = load(K.plan);
     if (plans.some(p => (p.reminders || []).includes(id))) {
       save(K.plan, plans.map(p => ((p.reminders || []).includes(id) ? Object.assign({}, p, { reminders: p.reminders.filter(x => x !== id), updatedAt: Date.now() }) : p)));
     }
-    if (e) log('admission.delete', `Menghapus jadwal seleksi "${e.title}"`, id);
   }
   /** Selisih hari kalender (WIB/zona pengguna) dari hari ini ke tanggal ymd. */
   function daysUntil(ymd, today) {
@@ -453,7 +434,49 @@
     log('ptn.import', `Impor data PTN: ${p.counts.newCampus} kampus baru, ${p.counts.updCampus} kampus diperbarui, ${p.counts.newFaculty} fakultas, ${p.counts.newMajor} jurusan baru, ${p.counts.updMajor} diperbarui`, null);
   }
 
+  /* ============================ data PTN bawaan (js/ptn-data.js) ============================ */
+  const catalogList = () => (global.PTN_CATALOG || []);
+  /** Kampus bawaan yang cocok dengan sebuah record (nama atau singkatan sama). */
+  const sameCampus = (a, b) => norm(a.name) === norm(b.name) || (!!a.short && !!b.short && norm(a.short) === norm(b.short));
+  /** Ringkasan: berapa kampus bawaan belum ada dan berapa record yang datanya bisa dilengkapi. */
+  function catalogStatus() {
+    const have = load(K.campus);
+    let missing = 0, fillable = 0;
+    catalogList().forEach(c => {
+      const rec = have.find(x => sameCampus(x, c));
+      if (!rec) { missing++; return; }
+      if (['short', 'city', 'province', 'website'].some(f => !rec[f] && c[f])) fillable++;
+    });
+    return { total: catalogList().length, missing, fillable };
+  }
+  /**
+   * Tambahkan kampus bawaan yang belum ada, dan lengkapi kolom kosong pada kampus yang sudah ada.
+   * Isian admin tidak pernah ditimpa. Satu kali simpan (satu sinkronisasi).
+   */
+  function installCatalog(actor) {
+    guard(actor);
+    const list = load(K.campus);
+    const now = Date.now();
+    let added = 0, filled = 0;
+    catalogList().forEach((c, i) => {
+      const rec = list.find(x => sameCampus(x, c));
+      if (!rec) {
+        list.push({ id: 'pc_' + now.toString(36) + '_' + i.toString(36), name: c.name, short: c.short, city: c.city, province: c.province,
+          type: CAMPUS_TYPES.includes(c.type) ? c.type : 'PTN', website: c.website, source: 'bawaan', updatedAt: now });
+        added++;
+        return;
+      }
+      let ch = false;
+      ['short', 'city', 'province', 'website'].forEach(f => { if (!rec[f] && c[f]) { rec[f] = c[f]; ch = true; } });
+      if (ch) { rec.updatedAt = now; filled++; }
+    });
+    if (added || filled) save(K.campus, list);
+    if (added || filled) log('ptn.catalog', `Menambahkan data PTN Indonesia: ${added} kampus baru${filled ? `, ${filled} kampus dilengkapi` : ''}`, null);
+    return { added, filled };
+  }
+
   global.PTN = {
+    catalogList, catalogStatus, installCatalog,
     K, CODES, CAMPUS_TYPES, LEVELS, TRACKS, MAX_CHOICES, COLUMNS, norm, num, subLabel,
     campuses, campus, faculties, faculty, majors, major, majorLabel,
     saveCampus, deleteCampus, saveFaculty, deleteFaculty, saveMajor, deleteMajor,

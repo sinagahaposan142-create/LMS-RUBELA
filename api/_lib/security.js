@@ -78,7 +78,34 @@ async function throttleLock(db, key, ms, now) {
   }]);
 }
 
+/* ---------- Brankas password (tabel `auth_vault`) ----------
+ * Admin perlu melihat password akun tutor, mentee, dan orang tua. Login tetap memakai
+ * hash scrypt (tabel `auth`); brankas menyimpan salinan terenkripsi AES-256-GCM yang
+ * hanya dibuka lewat aksi admin `pw_vault` setelah admin memasukkan ulang passwordnya.
+ * Kunci: env PASSWORD_VAULT_KEY (disarankan, di luar database). Tanpa env, kunci acak
+ * disimpan di tabel meta — tetap terenkripsi, tetapi bocornya database = bocornya kunci. */
+function vaultKeyFrom(secret) { return crypto.createHash('sha256').update('rubela-vault:' + String(secret)).digest(); }
+function vaultEncrypt(key, plain) {
+  const iv = crypto.randomBytes(12);
+  const c = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const enc = Buffer.concat([c.update(String(plain), 'utf8'), c.final()]);
+  return 'v1:' + iv.toString('base64url') + ':' + c.getAuthTag().toString('base64url') + ':' + enc.toString('base64url');
+}
+/** null bila rusak / kunci berbeda (mis. PASSWORD_VAULT_KEY diganti). */
+function vaultDecrypt(key, packed) {
+  try {
+    const [v, iv, tag, enc] = String(packed || '').split(':');
+    if (v !== 'v1' || !iv || !tag || enc == null) return null;
+    const d = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(iv, 'base64url'));
+    d.setAuthTag(Buffer.from(tag, 'base64url'));
+    return Buffer.concat([d.update(Buffer.from(enc, 'base64url')), d.final()]).toString('utf8');
+  } catch (e) {
+    return null;
+  }
+}
+
 module.exports = {
   hashPassword, verifyPassword, newToken, sha256, randomId, clientIp,
-  throttleState, throttleFail, throttleClear, throttleLock, SCRYPT
+  throttleState, throttleFail, throttleClear, throttleLock, SCRYPT,
+  vaultKeyFrom, vaultEncrypt, vaultDecrypt
 };
