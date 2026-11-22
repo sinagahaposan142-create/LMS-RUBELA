@@ -80,17 +80,27 @@
 
   /* ------------------------- mesin streak ------------------------- */
   const memo = new Map();
+  /** Sidik ringan isi kunci: panjang + 48 karakter terakhir (perubahan dengan panjang sama tetap terdeteksi). */
+  const sig = (x) => { const v = localStorage.getItem(x) || ''; return v.length + '~' + v.slice(-48); };
   function memoKey(userId) {
-    const k = ['lms_learning_log', 'lms_submissions', 'lms_cbt_attempts', 'lms_attendance', 'lms_streak_grants', 'lms_settings', 'lms_class_plans']
-      .map(x => (localStorage.getItem(x) || '').length).join(':');
+    const k = ['lms_learning_log', 'lms_submissions', 'lms_cbt_attempts', 'lms_attendance', 'lms_streak_grants', 'lms_settings', 'lms_class_plans', 'lms_users']
+      .map(sig).join(':');
     return userId + '|' + k + '|' + DB.ymdInTz(Date.now(), DB.streakTzFor(DB.getUser(userId))) + '|' + new Date().getUTCHours();
   }
 
-  /** Semua aktivitas (log sah + turunan) beserta XP setelah batas harian. */
-  function events(userId) {
+  /**
+   * Semua aktivitas (log sah + turunan) beserta XP setelah batas harian.
+   * - Hanya aktivitas sejak batas reset admin (gamiResetAt.streak) yang dihitung, termasuk
+   *   tugas/CBT/kehadiran turunan, sehingga program benar-benar dimulai dari nol.
+   * - Hari dihitung ulang dari waktu aktivitas memakai zona waktu saat ini, sehingga
+   *   perubahan zona waktu tidak membuat dua catatan jatuh pada hari yang berbeda.
+   */
+  function events(userId, tz) {
     const valid = DB.verifyLearningLog(userId);
-    const logged = DB.getLearningLog(userId).map(e => Object.assign({}, e, { valid: valid.get(e.id) !== false }));
-    const derivedRaw = DB.derivedLearning(userId).sort((a, b) => a.at - b.at);
+    const epoch = DB.gamiResetMap().streak;
+    const logged = DB.getLearningLog(userId).filter(e => !epoch || e.at >= epoch)
+      .map(e => Object.assign({}, e, { valid: valid.get(e.id) !== false, day: Number(e.at) ? DB.ymdInTz(e.at, tz) : e.day }));
+    const derivedRaw = DB.derivedLearning(userId).filter(e => !epoch || e.at >= epoch).sort((a, b) => a.at - b.at);
     const perDayType = {};
     const derived = derivedRaw.map(e => {
       const k = e.day + ':' + e.type;
@@ -111,7 +121,7 @@
     const today = DB.ymdInTz(now, tz);
     const goal = Math.max(1, Number(st.streakDailyGoal) || 3);
     const minAct = Math.max(1, Number(st.streakMinActivities) || 1);
-    const all = events(userId);
+    const all = events(userId, tz);
     const days = new Map();
     const dayOf = (d) => { if (!days.has(d)) days.set(d, { day: d, count: 0, types: new Set(), xp: 0, login: false, entries: [] }); return days.get(d); };
     let tampered = 0;
@@ -121,16 +131,21 @@
       d.entries.push(e);
       d.xp += Number(e.xp) || 0;
       if (e.type === 'login') { d.login = true; return; }
-      if (e.learning) { d.count++; d.types.add(e.type); }
+      // Jenis yang sudah tidak dipakai (mis. membaca materi, mini quiz) tidak menyalakan streak.
+      const def = T()[e.type];
+      if (def && def.learning && !def.retired) { d.count++; d.types.add(e.type); }
     });
-    // Target harian: bonus turunan bila jenis aktivitas berbeda ≥ target.
+    // Target harian: bonus turunan bila jenis aktivitas berbeda ≥ target (ikut tampil di riwayat).
     days.forEach(d => {
       if (d.types.size >= goal) {
         d.goalMet = true;
         d.xp += T().target.xp;
-        d.entries.push({ id: 'd_goal_' + d.day, type: 'target', day: d.day, at: parse(d.day) + 23 * 3600000, xp: T().target.xp, learning: true, derived: true, valid: true });
+        const g = { id: 'd_goal_' + d.day, userId, type: 'target', day: d.day, at: parse(d.day) + 23 * 3600000, xp: T().target.xp, learning: true, derived: true, valid: true };
+        d.entries.push(g);
+        all.push(g);
       }
     });
+    all.sort((a, b) => a.at - b.at);
     const isActive = (d) => { const x = days.get(d); return !!x && x.count >= minAct; };
     const activeList = [...days.values()].filter(d => d.count >= minAct).map(d => d.day).sort();
 
@@ -150,6 +165,22 @@
     const earnEvery = Math.max(0, Number(st.streakFreezeEarnEvery) || 0);
     const fMax = Math.max(0, Number(st.streakFreezeMax) || 0);
     const fMonth = Math.max(0, Number(st.streakFreezeMonthlyLimit) || 0);
+    /**
+     * Apakah celah hari kosong mulai `d` dapat ditutup freeze seluruhnya? Celah berakhir pada
+     * hari aktif berikutnya (atau kemarin bila hari ini belum aktif). Freeze tidak dipakai bila
+     * celahnya terlalu panjang — dulu 2 freeze habis percuma pada celah 3 hari.
+     */
+    const bridgeable = (d) => {
+      let stock = freezes;
+      const used = Object.assign({}, usedMonth);
+      for (let x = d; x < today && !isActive(x); x = addDays(x, 1)) {
+        if (x !== d && grantByDay[x]) stock = Math.min(fMax + 5, stock + grantByDay[x]);
+        const m = monthKey(x);
+        if (stock <= 0 || (used[m] || 0) >= fMonth) return false;
+        stock--; used[m] = (used[m] || 0) + 1;
+      }
+      return true;
+    };
     if (start) {
       for (let d = start; d <= today; d = addDays(d, 1)) {
         if (grantByDay[d]) freezes = Math.min(fMax + 5, freezes + grantByDay[d]);
@@ -159,7 +190,7 @@
           if (freezeOn && earnEvery && streak % earnEvery === 0) freezes = Math.min(Math.max(fMax, freezes), freezes + 1);
         } else if (d === today) {
           status[d] = 'pending';
-        } else if (freezeOn && streak > 0 && freezes > 0 && (usedMonth[monthKey(d)] || 0) < fMonth) {
+        } else if (freezeOn && streak > 0 && freezes > 0 && (usedMonth[monthKey(d)] || 0) < fMonth && bridgeable(d)) {
           freezes--; frozenTotal++;
           usedMonth[monthKey(d)] = (usedMonth[monthKey(d)] || 0) + 1;
           status[d] = 'frozen';
@@ -205,7 +236,9 @@
 
     // Batch / program belajar
     const total = programTotal();
-    const pStart = settings().streakProgramStart || activeList[0] || today;
+    // Awal program: tanggal yang diatur admin, lalu hari peluncuran, lalu hari aktif pertama.
+    const launched = DB.gamiState().startedAt;
+    const pStart = settings().streakProgramStart || (launched ? DB.ymdInTz(launched, tz) : '') || activeList[0] || today;
     const batchDay = Math.max(0, Math.min(total, diffDays(pStart, today) + 1));
     const batchActive = activeList.filter(d => d >= pStart && diffDays(pStart, d) < total).length;
 
@@ -228,7 +261,7 @@
   /* ------------------------- hook dashboard ------------------------- */
   /** Dipanggil saat dashboard dibuka & berkala: catat login, kirim pengingat. */
   function tick(user) {
-    if (!user || user.role !== 'siswa' || settings().streakEnabled === false) return;
+    if (!user || user.role !== 'siswa' || !DB.gamiLive()) return;
     try { DB.recordLearning(user.id, 'login', {}); } catch (e) { /* login hanya sekali sehari */ }
     const s = compute(user.id);
     const hour = DB.hourInTz(Date.now(), s.tz);
@@ -415,12 +448,38 @@
     </div>`;
   }
 
+  /** Jenis aktivitas → tab Arena Belajar (tombol "Mulai" langsung ke tab yang tepat). */
+  const ARENA_TAB = { latihan: 'practice', reading: 'reading', tantangan: 'challenge', games: 'games', katabaku: 'katabaku', vocab: 'vocab', eyd: 'eyd' };
+  /**
+   * Tantangan yang bergantung jadwal hanya tampil bila relevan hari ini:
+   *  - Tryout/CBT  : ada ujian yang sedang dibuka untuk mentee dan belum dikirim.
+   *  - Tugas       : ada tugas aktif (belum lewat tenggat) yang belum dikumpulkan.
+   *  - Kelas       : ada pertemuan kelas mentee hari ini (tidak dibatalkan).
+   * Yang sudah dikerjakan hari ini tetap tampil sebagai selesai.
+   */
+  function availableToday(s) {
+    const sid = s.userId;
+    const now = Date.now();
+    const tryout = DB.getCbtsForStudent(sid).some(c => {
+      const w = DB.cbtWindowFor(c, sid);
+      const a = DB.getCbtAttemptByStudent(c.id, sid);
+      return c.active !== false && now >= w.startAt && now <= w.endAt && !(a && a.submittedAt);
+    });
+    const subs = new Set(DB.getSubmissionsByStudent(sid).map(x => x.assignmentId));
+    const tugas = DB.studentContent('assignment', sid).some(a => !subs.has(a.id) && (!a.dueDate || Number(a.dueDate) >= now));
+    const kelas = DB.getClassPlansForStudent(sid).some(p => p.date === s.today && p.status !== 'cancelled');
+    const eyd = !!(global.EYD && EYD.available());
+    return { tryout, tugas, kelas, eyd };
+  }
   function goalHtml(s, opts) {
     const o = opts || {};
     const done = new Set(s.todayTypes);
     const pct = Math.min(100, Math.round(done.size / s.goal * 100));
-    const order = ['latihan', 'miniquiz', 'materi', 'reading', 'tryout', 'tugas', 'kelas', 'tantangan', 'games', 'target', 'login'];
-    const go = { latihan: 'arena', miniquiz: 'arena', reading: 'arena', tantangan: 'arena', games: 'arena', materi: 'my-courses', tryout: 'cbt', tugas: 'assignments', kelas: 'jadwal-siswa' };
+    const vocabOn = DB.getSettings().vocabEnabled !== false;
+    const avail = availableToday(s);
+    const order = ['tantangan', 'latihan', 'reading', 'eyd'].concat(vocabOn ? ['katabaku', 'vocab'] : [], ['tryout', 'tugas', 'kelas'])
+      .filter(k => !(k in avail) || avail[k] || done.has(k)).concat(['games', 'target', 'login']);
+    const go = { latihan: 'arena', reading: 'arena', tantangan: 'arena', games: 'arena', katabaku: 'arena', vocab: 'arena', eyd: 'arena', tryout: 'cbt', tugas: 'assignments', kelas: 'jadwal-siswa' };
     return `<div class="card sk-goal">
       <div class="card-header">${UI.secHead('🎯', 'Daily Learning Goal', `${done.size}/${s.goal} jenis aktivitas berbeda hari ini • hari berganti pukul 00.00 ${s.tz}`)}
         ${s.goalMet ? '<span class="badge badge-success">Target tercapai 🎉</span>' : ''}</div>
@@ -433,7 +492,7 @@
           <div class="sk-act-body"><strong>${esc(d.label)}</strong><span>${esc(d.criteria)}</span>
             <em>${d.learning ? `+${d.xp} XP${d.cap > 1 ? ` • maks ${d.cap}×/hari` : ''}` : 'tidak menyalakan streak'}</em></div>
           ${isDone ? '<span class="sk-check" aria-label="selesai">✓</span>'
-            : (!o.readOnly && go[k] && global.Dashboard && Dashboard.hasSection(go[k]) ? `<button type="button" class="btn btn-sm btn-secondary" data-sk-go="${go[k]}">Mulai</button>` : '')}
+            : (!o.readOnly && go[k] && global.Dashboard && Dashboard.hasSection(go[k]) ? `<button type="button" class="btn btn-sm btn-secondary" data-sk-go="${go[k]}" ${ARENA_TAB[k] ? `data-sk-tab="${ARENA_TAB[k]}"` : ''}>Mulai</button>` : '')}
         </div>`;
       }).join('')}</div>
     </div>`;
@@ -546,8 +605,9 @@
   function renderPage(container, student, opts) {
     const o = opts || {};
     const viewer = o.viewer || student;
-    if (settings().streakEnabled === false && viewer.role !== 'admin') {
-      container.innerHTML = '<div class="empty"><div class="empty-icon">🔥</div>Fitur streak sedang dinonaktifkan admin.</div>';
+    if (!DB.gamiLive() && (viewer.role === 'siswa' || viewer.role === 'orangtua')) {
+      container.innerHTML = pausedHtml('streak');
+      bindPaused(container);
       return;
     }
     const s = compute(student.id);
@@ -644,7 +704,10 @@
     });
 
     bindLake(container, s, student, () => renderPage(container, student, o));
-    container.querySelectorAll('[data-sk-go]').forEach(b => b.addEventListener('click', () => Dashboard.navigate(b.dataset.skGo)));
+    container.querySelectorAll('[data-sk-go]').forEach(b => b.addEventListener('click', () => {
+      if (b.dataset.skTab && global.Arena) Arena.setTab(b.dataset.skTab);
+      Dashboard.navigate(b.dataset.skGo);
+    }));
     const pf = container.querySelector('#skPrefForm');
     if (pf) pf.addEventListener('submit', (e) => {
       e.preventDefault();
@@ -707,9 +770,240 @@
   }
   const m_reached = (s, key) => s.milestones.some(m => m.unlock === key && m.reached);
 
+  /* =====================================================================
+   * Status program: Jeda / Jadwal peluncuran / Berjalan (DB.gamiState)
+   * Saat tidak berjalan, mentee & orang tua melihat layar ini di Streak,
+   * Arena Belajar, dan Game Battle. Server menolak aktivitas baru.
+   * ===================================================================*/
+  const DAY_ID = ['Minggu', 'Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu'];
+  const MON_ID = ['Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni', 'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'];
+  function fmtLaunch(ts) {
+    const d = UI.toTzDate(ts);
+    return `${DAY_ID[d.getDay()]}, ${d.getDate()} ${MON_ID[d.getMonth()]} ${d.getFullYear()} • ${String(d.getHours()).padStart(2, '0')}.${String(d.getMinutes()).padStart(2, '0')} ${UI.getTimezone()}`;
+  }
+  const PAUSE_TEXT = {
+    streak: 'Streak Belajar', arena: 'Arena Belajar', game: 'Game Battle'
+  };
+  const PAUSE_ART = `<svg viewBox="0 0 120 120" width="112" height="112" aria-hidden="true">
+    <circle cx="60" cy="60" r="54" fill="var(--primary-light)"/>
+    <path d="M60 22c13 9 20 25 18 44l-8 10H50l-8-10c-2-19 5-35 18-44z" fill="var(--surface)" stroke="var(--primary)" stroke-width="3" stroke-linejoin="round"/>
+    <circle cx="60" cy="50" r="7" fill="var(--primary)"/>
+    <path d="M44 64l-10 12 14-2M76 64l10 12-14-2" fill="none" stroke="var(--primary)" stroke-width="3" stroke-linejoin="round"/>
+    <path d="M53 82c1 8 4 13 7 16 3-3 6-8 7-16" fill="#f59e0b" class="gm-flame"/>
+  </svg>`;
+  function pausedHtml(kind) {
+    const g = DB.gamiState();
+    const soon = g.status === 'scheduled' && g.launchAt;
+    const name = PAUSE_TEXT[kind] || 'Fitur ini';
+    return `<section class="card gm-paused" data-gm-paused>
+      <div class="gm-paused-art">${PAUSE_ART}</div>
+      <div class="gm-paused-body">
+        <span class="gm-pill ${soon ? 'is-soon' : 'is-pause'}">${soon ? 'Segera dibuka' : 'Sedang disiapkan'}</span>
+        <h2>${esc(name)} ${soon ? 'dibuka sebentar lagi' : 'sedang dijeda sementara'}</h2>
+        <p>${esc(g.note || 'Admin sedang menyiapkan pembaruan. Streak, Arena Belajar, dan Game Battle akan dibuka kembali untuk semua mentee secara bersamaan.')}</p>
+        ${soon ? `<div class="gm-count" data-gm-count="${g.launchAt}" aria-live="polite"><strong>${esc(fmtLaunch(g.launchAt))}</strong><span data-gm-left></span></div>` : ''}
+        <ul class="gm-feats">
+          <li><span>🔥</span>Streak harian dan Kampus Danau</li>
+          <li><span>🏟️</span>Tantangan, latihan, Reading Text, kosakata</li>
+          <li><span>⚔️</span>Game Battle 1 lawan 1</li>
+        </ul>
+        <p class="muted small">Materi, tugas, CBT, dan jadwal kelas tetap berjalan seperti biasa.</p>
+      </div>
+    </section>`;
+  }
+  /** Kartu ringkas untuk beranda mentee/orang tua saat program belum berjalan. */
+  function pausedCardHtml() {
+    const g = DB.gamiState();
+    const soon = g.status === 'scheduled' && g.launchAt;
+    return `<div class="card sk-widget gm-mini" data-gm-paused>
+      <div class="sk-widget-main"><span class="gm-mini-ic" aria-hidden="true">${soon ? '🚀' : '⏸️'}</span>
+        <div><div class="sk-eyebrow">Streak & Game Battle</div>
+          <strong class="sk-widget-num">${soon ? 'Segera dibuka' : 'Sedang disiapkan'}</strong>
+          <span class="muted small">${soon ? esc(fmtLaunch(g.launchAt)) : 'Admin akan membukanya untuk semua mentee.'}</span></div></div>
+    </div>`;
+  }
+  function leftText(ms) {
+    if (ms <= 0) return 'Membuka…';
+    const d = Math.floor(ms / 86400000), h = Math.floor(ms / 3600000) % 24, m = Math.floor(ms / 60000) % 60, sec = Math.floor(ms / 1000) % 60;
+    return d ? `${d} hari ${h} jam lagi` : (h ? `${h} jam ${m} menit lagi` : `${m}:${String(sec).padStart(2, '0')} lagi`);
+  }
+  /** Hitung mundur peluncuran; berhenti sendiri saat elemen dilepas dari halaman. */
+  function bindPaused(root) {
+    root.querySelectorAll('[data-gm-count]').forEach(el => {
+      const at = Number(el.dataset.gmCount);
+      const out = el.querySelector('[data-gm-left]');
+      const tick = () => {
+        if (!el.isConnected) { clearInterval(t); return; }
+        out.textContent = leftText(at - Date.now());
+        if (Date.now() >= at) clearInterval(t);
+      };
+      const t = setInterval(tick, 1000);
+      tick();
+    });
+  }
+
+  /** Catatan untuk admin/tutor di halaman terkait saat program tidak berjalan ('' bila berjalan). */
+  function staffNoteHtml(what) {
+    const g = DB.gamiState();
+    if (g.live) return '';
+    const when = g.status === 'scheduled' && g.launchAt ? `dijadwalkan dibuka <strong>${esc(fmtLaunch(g.launchAt))}</strong>` : 'sedang <strong>dijeda</strong> admin';
+    return `<div class="alert alert-info gm-note">⏸ Program Streak, Arena Belajar & Game Battle ${when}. Mentee belum dapat bermain; ${esc(what || 'Anda tetap dapat menyiapkan konten')}.
+      <span class="muted small">Status diatur admin di menu Streak & Gamifikasi.</span></div>`;
+  }
+
+  /* ---------- panel kendali admin ---------- */
+  function controlHtml() {
+    const g = DB.gamiState();
+    const c = DB.gamiProgressCounts();
+    const total = c.streak + c.arena + c.games;
+    const pill = g.live ? '<span class="gm-pill is-live">● Berjalan</span>'
+      : g.status === 'scheduled' ? `<span class="gm-pill is-soon">🗓️ Terjadwal • ${esc(fmtLaunch(g.launchAt))}</span>` : '<span class="gm-pill is-pause">⏸ Dijeda</span>';
+    const r = g.resetAt;
+    const lastReset = Math.max(r.streak, r.arena, r.games);
+    return `<section class="card gm-ctl" aria-label="Kendali program gamifikasi">
+      <div class="gm-ctl-main">
+        <div class="gm-ctl-title">${pill}<h3>Program Streak, Arena Belajar & Game Battle</h3>
+          <p class="muted small">${g.live ? 'Mentee dapat bermain dan menyalakan streak.' : 'Mentee & orang tua melihat layar "sedang disiapkan"; server menolak aktivitas baru. Materi, tugas, CBT, dan jadwal tetap berjalan.'}
+            ${lastReset ? ` Reset terakhir: ${esc(UI.fmtDateTime(lastReset))}.` : ''}</p></div>
+        <div class="gm-ctl-acts">
+          ${g.live ? '<button type="button" class="btn btn-secondary" data-gm="pause">⏸ Jeda</button>'
+            : '<button type="button" class="btn btn-primary" data-gm="launch">🚀 Luncurkan</button><button type="button" class="btn btn-secondary" data-gm="schedule">🗓️ Jadwalkan</button>'}
+          <button type="button" class="btn btn-ghost pf-danger" data-gm="reset">↺ Reset progres…</button>
+        </div>
+      </div>
+      <div class="gm-ctl-stats">
+        ${Object.keys(DB.GAMI_SCOPES).filter(k => k !== 'belajar').map(k => `<div><span>${DB.GAMI_SCOPES[k].icon} ${esc(DB.GAMI_SCOPES[k].label)}</span><strong>${c[k]}</strong><em>data tersimpan</em></div>`).join('')}
+        <div><span>Σ Total progres</span><strong>${total}</strong><em>${total ? 'akan hilang bila direset' : 'masih bersih — siap dimulai dari nol'}</em></div>
+      </div>
+    </section>`;
+  }
+  function bindControl(root, admin, rerender) {
+    root.querySelectorAll('[data-gm]').forEach(b => b.addEventListener('click', () => {
+      const a = b.dataset.gm;
+      if (a === 'pause') openPause(admin, rerender, false);
+      else if (a === 'schedule') openPause(admin, rerender, true);
+      else if (a === 'launch') openLaunch(admin, rerender);
+      else if (a === 'reset') openReset(admin, rerender);
+    }));
+  }
+  function openPause(admin, done, schedule) {
+    const g = DB.gamiState();
+    const def = Date.now() + 86400000;
+    UI.modal.open(schedule ? 'Jadwalkan Peluncuran' : 'Jeda Program', `<form id="gmPauseForm" class="form">
+      <p class="muted small" style="margin-top:0;">${schedule ? 'Program tetap terkunci sampai waktu ini, lalu terbuka otomatis untuk semua mentee tanpa perlu membuka LMS.'
+        : 'Streak, Arena Belajar, dan Game Battle dikunci untuk mentee selama pembaruan atau perbaikan. Battle yang sedang berjalan dihentikan.'}</p>
+      <div class="form-group"><label for="gmNote">Pesan untuk mentee</label>
+        <textarea id="gmNote" rows="3" maxlength="300" placeholder="mis. Kami sedang menambah game baru. Dibuka kembali hari Senin!">${esc(g.note)}</textarea></div>
+      <div class="form-group"><label for="gmAt">${schedule ? 'Waktu peluncuran' : 'Rencana dibuka (opsional)'}</label>
+        <input id="gmAt" type="datetime-local" ${schedule ? 'required' : ''} value="${schedule ? esc(UI.toDateTimeLocalInput(g.launchAt || def)) : ''}" />
+        <div class="muted small">${schedule ? '' : 'Isi bila ingin program terbuka otomatis pada waktu tertentu.'}</div></div>
+      <label class="check-row"><input type="checkbox" id="gmStart" ${schedule ? 'checked' : ''}/> Mulai hitungan masa program (batch) dari hari peluncuran</label>
+      <div class="pf-actions"><span></span><div class="pf-actions-r"><button type="button" class="btn btn-secondary" data-close>Batal</button>
+        <button type="submit" class="btn btn-primary">${schedule ? 'Jadwalkan' : 'Jeda sekarang'}</button></div></div></form>`);
+    const f = document.getElementById('gmPauseForm');
+    f.querySelector('[data-close]').addEventListener('click', () => UI.modal.close());
+    f.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const at = f.querySelector('#gmAt').value ? UI.tzInputToUtc(f.querySelector('#gmAt').value) : 0;
+      try {
+        DB.setGamiStatus(at ? 'scheduled' : 'paused', { note: f.querySelector('#gmNote').value, launchAt: at, programStartToday: at && f.querySelector('#gmStart').checked }, admin);
+        if (global.Games && Games.stopSession) Games.stopSession();
+        memo.clear(); UI.modal.close();
+        UI.toast(at ? `Peluncuran dijadwalkan ${fmtLaunch(at)}.` : 'Program dijeda. Mentee melihat layar "sedang disiapkan".', 'success');
+        done();
+      } catch (err) { UI.toast(err.message, 'error'); }
+    });
+  }
+  function openLaunch(admin, done) {
+    const c = DB.gamiProgressCounts();
+    const has = c.streak + c.arena + c.games;
+    UI.modal.open('Luncurkan Program', `<form id="gmLaunchForm" class="form">
+      <p class="muted small" style="margin-top:0;">Streak, Arena Belajar, dan Game Battle langsung terbuka untuk semua mentee.</p>
+      <label class="check-row"><input type="checkbox" id="glStart" checked /> Mulai hitungan masa program (batch) dari hari ini</label>
+      <label class="check-row"><input type="checkbox" id="glNotify" checked /> Kirim notifikasi ke semua mentee</label>
+      <label class="check-row"><input type="checkbox" id="glReset" ${has ? '' : 'disabled'} /> Reset semua progres dulu agar semua mulai dari nol <span class="muted small">(${has} data)</span></label>
+      <div class="form-group hidden" id="glPwBox"><label for="glPw">Password admin (wajib untuk reset)</label><input id="glPw" type="password" autocomplete="current-password" /></div>
+      <div id="glErr" class="alert alert-error hidden"></div>
+      <div class="pf-actions"><span></span><div class="pf-actions-r"><button type="button" class="btn btn-secondary" data-close>Batal</button>
+        <button type="submit" class="btn btn-primary">🚀 Luncurkan sekarang</button></div></div></form>`);
+    const f = document.getElementById('gmLaunchForm');
+    const rs = f.querySelector('#glReset');
+    rs.addEventListener('change', () => f.querySelector('#glPwBox').classList.toggle('hidden', !rs.checked));
+    f.querySelector('[data-close]').addEventListener('click', () => UI.modal.close());
+    f.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const btn = f.querySelector('[type=submit]');
+      const err = f.querySelector('#glErr');
+      err.classList.add('hidden');
+      UI.setBusy(btn, true);
+      try {
+        if (rs.checked) await runReset(admin, ['streak', 'arena', 'games'], f.querySelector('#glPw').value);
+        DB.setGamiStatus('live', { programStartToday: f.querySelector('#glStart').checked }, admin);
+        if (f.querySelector('#glNotify').checked) {
+          const ids = DB.getUsers().filter(u => u.role === 'siswa' && (u.status || 'Aktif') === 'Aktif').map(u => u.id);
+          DB.notifyUsers(ids, { type: 'info', icon: '🚀', title: 'Streak, Arena & Game Battle sudah dibuka!', body: 'Mulai streak pertamamu hari ini dan tantang temanmu di Game Battle.', link: 'streak' });
+        }
+        memo.clear(); UI.modal.close();
+        UI.toast('Program diluncurkan untuk semua mentee. 🚀', 'success');
+        done();
+      } catch (ex) { err.textContent = ex.message; err.classList.remove('hidden'); }
+      finally { UI.setBusy(btn, false); }
+    });
+  }
+  /** Reset progres: mode server lewat aksi gami_reset (konfirmasi password, satu transaksi). */
+  async function runReset(admin, scopes, password) {
+    if (global.Auth && Auth.isServer()) {
+      const r = await Sync.api('gami_reset', { scopes, password });
+      if (!r.ok) throw new Error(r.error || 'Reset gagal.');
+      try { await Sync.syncNow('gami-reset'); } catch (e) { /* data tertarik pada sinkron berikutnya */ }
+      memo.clear();
+      return r;
+    }
+    if (!(await Auth.matchesAccountPassword(password))) throw new Error('Password admin salah.');
+    const r = DB.gamiResetLocal(scopes, admin);
+    memo.clear();
+    return r;
+  }
+  function openReset(admin, done) {
+    const c = DB.gamiProgressCounts();
+    const sc = DB.GAMI_SCOPES;
+    UI.modal.open('Reset Progres Mentee', `<form id="gmResetForm" class="form">
+      <div class="alert alert-warning small">Progres yang dipilih dihapus untuk <strong>semua mentee</strong> dan tidak dapat dibatalkan. Aktivitas sebelum reset
+        (termasuk tugas, CBT, dan kehadiran) tidak lagi menyalakan streak, sehingga semua mulai dari nol. Nilai tugas, CBT, dan presensi tetap utuh.</div>
+      <fieldset class="gm-scopes"><legend>Bagian yang direset</legend>
+        ${Object.keys(sc).map(k => `<label class="gm-scope"><input type="checkbox" name="scope" value="${k}" ${k === 'belajar' ? '' : 'checked'} />
+          <span><strong>${sc[k].icon} ${esc(sc[k].label)}</strong><small>${c[k]} data${k === 'streak' ? ' • streak, XP, level, milestone, freeze' : k === 'arena' ? ' • riwayat jawaban, progres kartu kosakata' : k === 'games' ? ' • skor, rekor, riwayat battle, Main Bareng' : ' • jam belajar & tujuan (opsional)'}</small></span></label>`).join('')}
+      </fieldset>
+      <div class="form-group"><label for="grConfirm">Ketik <strong>RESET</strong> untuk konfirmasi</label><input id="grConfirm" autocomplete="off" /></div>
+      <div class="form-group"><label for="grPw">Password admin</label><input id="grPw" type="password" autocomplete="current-password" required /></div>
+      <div id="grErr" class="alert alert-error hidden"></div>
+      <div class="pf-actions"><span></span><div class="pf-actions-r"><button type="button" class="btn btn-secondary" data-close>Batal</button>
+        <button type="submit" class="btn btn-danger">Reset sekarang</button></div></div></form>`);
+    const f = document.getElementById('gmResetForm');
+    f.querySelector('[data-close]').addEventListener('click', () => UI.modal.close());
+    f.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const err = f.querySelector('#grErr');
+      err.classList.add('hidden');
+      const scopes = [...f.querySelectorAll('[name=scope]:checked')].map(x => x.value);
+      const fail = (m) => { err.textContent = m; err.classList.remove('hidden'); };
+      if (!scopes.length) return fail('Pilih minimal satu bagian.');
+      if (f.querySelector('#grConfirm').value.trim().toUpperCase() !== 'RESET') return fail('Ketik RESET untuk melanjutkan.');
+      const btn = f.querySelector('[type=submit]');
+      UI.setBusy(btn, true);
+      try {
+        const r = await runReset(admin, scopes, f.querySelector('#grPw').value);
+        UI.modal.close();
+        UI.toast(`Progres direset (${r.removed} data dihapus). Semua mentee mulai dari nol.`, 'success');
+        done();
+      } catch (ex) { fail(ex.message); }
+      finally { UI.setBusy(btn, false); }
+    });
+  }
+
   /* ------------------------- widget ringkas (overview) ------------------------- */
   function widgetHtml(student, opts) {
-    if (settings().streakEnabled === false) return '';
+    if (!DB.gamiLive()) return pausedCardHtml();
     const s = compute(student.id);
     const o = opts || {};
     return `<div class="card sk-widget ${s.atRisk ? 'is-risk' : ''}">
@@ -791,13 +1085,22 @@
   }
 
   /* ------------------------- tutor ------------------------- */
+  let tutorTab = 'roster';
   function renderTutor(container, user) {
+    container.innerHTML = `
+      ${staffNoteHtml('Anda tetap dapat menyiapkan soal kosakata')}
+      <div class="tabs">${[['roster', '👥 Streak Mentee'], ['vocab', '🔤 Soal Kosakata']]
+        .map(([k, l]) => `<button type="button" class="tab-btn ${tutorTab === k ? 'active' : ''}" data-sk-tab="${k}">${l}</button>`).join('')}</div>
+      <div id="skTutorBox"></div>`;
+    container.querySelectorAll('[data-sk-tab]').forEach(b => b.addEventListener('click', () => { tutorTab = b.dataset.skTab; renderTutor(container, user); }));
+    const box = container.querySelector('#skTutorBox');
+    if (tutorTab === 'vocab') { VocabAdmin.render(box, user); return; }
     const ids = new Set();
     DB.getCoursesByTeacher(user.id).forEach(c => DB.getEnrollmentsByCourse(c.id).forEach(e => ids.add(e.studentId)));
     const people = DB.getUsers().filter(u => ids.has(u.id));
-    container.innerHTML = `<div class="card"><div class="card-header">${UI.secHead('🔥', 'Streak Belajar Siswa Saya', 'mentee di kelas yang Anda ampu • hanya baca')}</div><div id="skTutor"></div></div>`;
-    if (!people.length) { container.querySelector('#skTutor').innerHTML = '<div class="empty"><div class="empty-icon">📭</div>Belum ada siswa di kelas Anda.</div>'; return; }
-    renderRoster(container.querySelector('#skTutor'), user, people, { canGrant: false });
+    box.innerHTML = `<div class="card"><div class="card-header">${UI.secHead('🔥', 'Streak Belajar Mentee Saya', 'mentee di kelas yang Anda ampu • hanya baca')}</div><div id="skTutor"></div></div>`;
+    if (!people.length) { box.querySelector('#skTutor').innerHTML = '<div class="empty"><div class="empty-icon">📭</div>Belum ada mentee di kelas Anda.</div>'; return; }
+    renderRoster(box.querySelector('#skTutor'), user, people, { canGrant: false });
   }
 
   /* ------------------------- admin ------------------------- */
@@ -805,14 +1108,17 @@
   function renderAdmin(container, admin) {
     const st = settings();
     container.innerHTML = `
-      <div class="tabs">${[['roster', '👥 Ringkasan Mentee'], ['settings', '⚙️ Aturan Streak'], ['milestones', '🏅 Milestone & Visual'], ['campus', '🏛️ Kampus'], ['board', '🏆 Leaderboard']]
+      ${controlHtml()}
+      <div class="tabs">${[['roster', '👥 Ringkasan Mentee'], ['vocab', '🔤 Soal Kosakata'], ['settings', '⚙️ Aturan Streak'], ['milestones', '🏅 Milestone & Visual'], ['campus', '🏛️ Kampus'], ['board', '🏆 Leaderboard']]
         .map(([k, l]) => `<button type="button" class="tab-btn ${adminTab === k ? 'active' : ''}" data-sk-tab="${k}">${l}</button>`).join('')}</div>
       <div id="skAdminBox"></div>`;
     container.querySelectorAll('[data-sk-tab]').forEach(b => b.addEventListener('click', () => { adminTab = b.dataset.skTab; renderAdmin(container, admin); }));
+    bindControl(container, admin, () => renderAdmin(container, admin));
     const box = container.querySelector('#skAdminBox');
     const save = (pairs, msg) => { pairs.forEach(([k, v]) => DB.setSetting(k, v)); memo.clear(); UI.toast(msg || 'Disimpan.'); renderAdmin(container, admin); };
     const int = (v, lo, hi) => { const n = Math.round(Number(v)); if (!Number.isFinite(n) || n < lo || n > hi) throw new Error(`Nilai harus ${lo}–${hi}.`); return n; };
 
+    if (adminTab === 'vocab') { VocabAdmin.render(box, admin); return; }
     if (adminTab === 'roster') {
       box.innerHTML = '<div class="card"><div class="card-header">' + UI.secHead('🔥', 'Streak Seluruh Mentee', 'pantau risiko streak putus, beri Streak Freeze dengan alasan yang tercatat') + '</div><div id="skAdmRoster"></div></div>';
       renderRoster(box.querySelector('#skAdmRoster'), admin, DB.getUsers().filter(u => u.role === 'siswa'), { canGrant: true });
@@ -821,7 +1127,6 @@
     if (adminTab === 'settings') {
       box.innerHTML = `<form class="card form" id="skSetForm">
         <div class="card-header">${UI.secHead('⚙️', 'Aturan Streak', 'berlaku untuk seluruh mentee; streak dihitung ulang otomatis')}</div>
-        <label class="check-row"><input type="checkbox" name="enabled" ${st.streakEnabled !== false ? 'checked' : ''}/> Aktifkan fitur streak & gamifikasi</label>
         <div class="form-row">
           <div class="form-group"><label>Penghitungan hari</label><select name="tzMode" class="input">
             <option value="lms" ${st.streakTimezoneMode !== 'user' ? 'selected' : ''}>Zona waktu LMS</option>
@@ -849,7 +1154,7 @@
           <div class="form-group"><label>Durasi batch (hari)</label><input type="number" name="prog" min="30" max="1000" value="${st.streakProgramDays}" /></div>
           <div class="form-group"><label>Tambahan hari (perpanjangan)</label><input type="number" name="extra" min="0" max="365" value="${st.streakProgramExtraDays}" /></div>
           <div class="form-group"><label>Tanggal mulai batch</label><input type="date" name="start" value="${esc(st.streakProgramStart || '')}" />
-            <div class="muted small">Kosong = mulai dari aktivitas pertama tiap mentee.</div></div>
+            <div class="muted small">Kosong = hari peluncuran program, atau aktivitas pertama tiap mentee.</div></div>
         </div>
         <p class="muted small">Total batch saat ini: <strong>${programTotal()} hari</strong>. Milestone "Satu Batch Penuh" dan skala pertumbuhan visual otomatis menyesuaikan.</p>
         <div class="flex-gap" style="justify-content:flex-end;"><button class="btn btn-primary" type="submit">Simpan Aturan</button></div>
@@ -859,7 +1164,7 @@
         const f = e.target;
         try {
           if (f.start.value && !/^\d{4}-\d{2}-\d{2}$/.test(f.start.value)) throw new Error('Tanggal mulai tidak valid.');
-          save([['streakEnabled', f.enabled.checked], ['streakTimezoneMode', f.tzMode.value === 'user' ? 'user' : 'lms'],
+          save([['streakTimezoneMode', f.tzMode.value === 'user' ? 'user' : 'lms'],
             ['lmsTimezone', DB.TZ_OFFSETS[f.tz.value] != null ? f.tz.value : 'WIB'], ['streakMinActivities', int(f.minAct.value, 1, 10)],
             ['streakDailyGoal', int(f.goal.value, 1, 10)], ['streakWeeklyTarget', int(f.week.value, 1, 7)], ['streakMonthlyTarget', int(f.month.value, 1, 28)],
             ['streakReminderHour', int(f.hour.value, 0, 23)], ['streakFreezeEnabled', f.freeze.checked], ['streakFreezeEarnEvery', int(f.earn.value, 0, 60)],
@@ -957,8 +1262,10 @@
   }
 
   global.StreakAPI = {
+    /** Buka tab tertentu saat halaman streak admin/tutor digambar berikutnya (mis. dari Arena admin). */
+    openTab: (k) => { adminTab = k; tutorTab = k === 'vocab' ? 'vocab' : 'roster'; },
     compute, tick, bonusPoints, milestones, universities, levelOf, programTotal,
-    renderPage, renderAdmin, renderTutor, renderRoster, widgetHtml, bindWidget, lakeSvg,
+    renderPage, renderAdmin, renderTutor, renderRoster, widgetHtml, bindWidget, lakeSvg, pausedHtml, bindPaused, fmtLaunch, staffNoteHtml,
     clearCache: () => memo.clear(), DEFAULT_MILESTONES, DEFAULT_UNIVERSITIES
   };
 })(window);

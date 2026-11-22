@@ -26,12 +26,12 @@
     }[c]));
   }
 
-  /** Render teks soal: pakai RichText/LaTeX bila tersedia, jika tidak teks biasa. */
   function renderText(text) {
-    if (global.RichText && typeof RichText.render === 'function') {
-      try { return RichText.render(text); } catch (e) { /* jatuh ke teks biasa */ }
+    // Soal datang sebagai teks polos (QCore.plainText): di-escape, rumus $…$ tetap dirender.
+    if (global.RichText && typeof RichText.renderMathInText === 'function') {
+      try { return RichText.renderMathInText(String(text || '')).replace(/\n/g, '<br>'); } catch (e) { /* jatuh ke teks biasa */ }
     }
-    return esc(text);
+    return esc(text).replace(/\n/g, '<br>');
   }
 
   function settings() {
@@ -49,7 +49,7 @@
     const s = settings();
     if (!s.enabled) return false;
     if (!s.roles.includes(user.role)) return false;
-    return DB.getActiveSecurityQuestions().length > 0;
+    return DB.loginQuizPool().length > 0;
   }
 
   /* ---- Jeda setelah kesempatan habis ---- */
@@ -70,15 +70,15 @@
     return Math.max(0, blockedUntil(username) - Date.now());
   }
 
-  /** Ambil soal acak yang belum dipakai pada sesi verifikasi ini. */
+  /** Soal acak yang belum dipakai pada sesi ini (sumber pilihan admin); pilihan jawaban diacak. */
   function pickQuestion(used) {
-    const pool = DB.getActiveSecurityQuestions().filter(q =>
-      Array.isArray(q.options) && q.options.length >= 2 &&
-      q.correctIndex != null && q.options[q.correctIndex] != null);
+    const pool = DB.loginQuizPool();
     if (!pool.length) return null;
-    const fresh = pool.filter(q => !used.has(q.id));
+    const fresh = pool.filter(q => !used.has(q.ref));
     const list = fresh.length ? fresh : pool;
-    return list[Math.floor(Math.random() * list.length)];
+    const q = list[Math.floor(Math.random() * list.length)];
+    const perm = q.options.map((_, i) => i).sort(() => Math.random() - 0.5);
+    return { id: q.ref, text: q.text, options: perm.map(i => q.options[i]), key: perm.indexOf(q.key), subtest: q.subtest, difficulty: q.difficulty, source: (global.QCore && QCore.SOURCES[q.src] || {}).label || '' };
   }
 
   function close() {
@@ -141,6 +141,7 @@
         <div class="lq-meta">
           <span class="badge badge-info">${esc(question.subtest || 'UTBK')}</span>
           <span class="badge badge-gray">${esc(question.difficulty || 'mudah')}</span>
+          ${question.source ? `<span class="badge badge-gray">${esc(question.source)}</span>` : ''}
         </div>
         <div class="lq-q">${renderText(question.text)}</div>
         <div class="lq-opts">
@@ -158,7 +159,7 @@
         const pick = Number(btn.dataset.pick);
         body.querySelectorAll('[data-pick]').forEach(b => { b.disabled = true; });
 
-        if (pick === Number(question.correctIndex)) {
+        if (pick === question.key) {
           btn.classList.add('is-right');
           setBlocked(user.username, 0);
           setTimeout(() => {
@@ -169,8 +170,6 @@
         }
 
         btn.classList.add('is-wrong');
-        const right = body.querySelector(`[data-pick="${Number(question.correctIndex)}"]`);
-        if (right) right.classList.add('is-right');
         left--;
 
         setTimeout(() => {
@@ -234,6 +233,7 @@
         <div class="lq-meta">
           <span class="badge badge-info">${esc(question.subtest || 'UTBK')}</span>
           <span class="badge badge-gray">${esc(question.difficulty || 'mudah')}</span>
+          ${question.source ? `<span class="badge badge-gray">${esc(question.source)}</span>` : ''}
         </div>
         <div class="lq-q">${renderText(question.text)}</div>
         <div class="lq-opts">
@@ -256,10 +256,6 @@
           return;
         }
         btn.classList.add('is-wrong');
-        if (resp.correctIndex != null) {
-          const right = body.querySelector(`[data-pick="${Number(resp.correctIndex)}"]`);
-          if (right) right.classList.add('is-right');
-        }
         setTimeout(() => {
           if (resp.done || !resp.question) { fail(resp.error || 'Verifikasi gagal. Silakan masuk lagi.'); return; }
           question = resp.question;

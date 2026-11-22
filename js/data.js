@@ -30,7 +30,12 @@
     submissions: 'lms_submissions',
     enrollments: 'lms_enrollments',
     questions: 'lms_questions',
+    passages: 'lms_passages',
     cbts: 'lms_cbts',
+    cbtContribs: 'lms_cbt_contribs',
+    qHistory: 'lms_q_history',
+    vocabItems: 'lms_vocab_items',
+    vocabProgress: 'lms_vocab_progress',
     cbtAttempts: 'lms_cbt_attempts',
     attendance: 'lms_attendance',
     payments: 'lms_payments',
@@ -38,6 +43,7 @@
     salaries: 'lms_salaries',
     notifications: 'lms_notifications',
     classPlans: 'lms_class_plans',
+    materialPlans: 'lms_material_plans',
     whiteboards: 'lms_whiteboards',
     motivations: 'lms_motivations',
     securityQuestions: 'lms_security_questions',
@@ -55,9 +61,10 @@
     'lms_activity_log', 'lms_birthday_notified', 'lms_whiteboard_boards',
     'lms_learning_log', 'lms_streak_grants', 'lms_reading_texts', 'lms_verses',
     'lms_hub_courses', 'lms_hub_progress', 'lms_hub_payments', 'lms_capsule_vaults', 'lms_capsules',
-    'lms_music_tracks', 'lms_ai_chats', 'lms_game_questions', 'lms_game_battles', 'lms_game_scores',
+    'lms_music_tracks', 'lms_ai_chats', 'lms_game_questions', 'lms_game_battles', 'lms_game_scores', 'lms_game_rooms', 'lms_game_players',
     'lms_topics', 'lms_news', 'lms_ptn_campuses', 'lms_ptn_faculties', 'lms_ptn_majors', 'lms_admission_events', 'lms_utbk_plans',
-    'lms_groups', 'lms_group_posts', 'lms_group_answers'
+    'lms_groups', 'lms_group_posts', 'lms_group_answers', 'lms_study_sessions', 'lms_study_goals', 'lms_study_stats', 'lms_subtests',
+    'lms_session_reviews'
   ];
 
   /* ===== Hari & jadwal ===== */
@@ -77,7 +84,7 @@
    * Urutan array = urutan resmi pengerjaan subtest UTBK. Ujian mode
    * "Gabungan 7 Subtest" dikerjakan berurutan mengikuti indeks ini.
    */
-  const SUBTESTS = [
+  const BASE_SUBTESTS = Object.freeze([
     { code: 'PU',    name: 'Penalaran Umum (PU)',                            short: 'PU',    group: 'TPS',      icon: '🧩', defaultMinutes: 30 },
     { code: 'PPU',   name: 'Pengetahuan dan Pemahaman Umum (PPU)',           short: 'PPU',   group: 'TPS',      icon: '📖', defaultMinutes: 15 },
     { code: 'PBM',   name: 'Kemampuan Memahami Bacaan dan Menulis (PBM)',    short: 'PBM',   group: 'TPS',      icon: '✍️', defaultMinutes: 25 },
@@ -85,8 +92,51 @@
     { code: 'LBIND', name: 'Literasi dalam Bahasa Indonesia',               short: 'Lit. Indonesia', group: 'Literasi', icon: '🇮🇩', defaultMinutes: 42 },
     { code: 'LBING', name: 'Literasi dalam Bahasa Inggris',                 short: 'Lit. Inggris',   group: 'Literasi', icon: '🇬🇧', defaultMinutes: 20 },
     { code: 'PM',    name: 'Penalaran Matematika',                          short: 'Pen. Matematika', group: 'Penalaran', icon: '📐', defaultMinutes: 42 }
-  ];
+  ].map(x => Object.freeze(x)));
+  /* Subtest tambahan admin (lms_subtests, mis. LBI Saintek & LBI Soshum sebagai varian
+   * Literasi Bahasa Indonesia). Daftar aktif = bawaan + tambahan aktif; varian ditaruh
+   * tepat setelah subtest induknya. Array yang sama dipakai ulang (diisi ulang di tempat)
+   * sehingga semua modul selalu membaca daftar terbaru lewat DB.SUBTESTS. */
+  const SUBTEST_KEY = 'lms_subtests';
+  const SUBTEST_CODE = /^[A-Z][A-Z0-9]{1,9}$/;
+  const SUBTESTS = BASE_SUBTESTS.slice();
   const SUBTEST_NAMES = SUBTESTS.map(s => s.name);
+  let subtestAll = BASE_SUBTESTS.slice();       // termasuk tambahan yang diarsipkan (untuk soal lama)
+  let subtestRaw;
+  function cleanSubtestRec(r) {
+    if (!r || typeof r !== 'object') return null;
+    const name = String(r.name || '').replace(/[<>]/g, '').replace(/\s+/g, ' ').trim();
+    const code = String(r.code || '').toUpperCase();
+    if (name.length < 2 || name.length > 120 || !SUBTEST_CODE.test(code)) return null;
+    const base = BASE_SUBTESTS.find(b => b.code === r.variantOf) || null;
+    return Object.freeze({
+      id: String(r.id || ''), code, name, custom: true,
+      short: String(r.short || '').replace(/[<>]/g, '').trim().slice(0, 24) || code,
+      group: String(r.group || (base ? base.group : 'Lainnya')).replace(/[<>]/g, '').trim().slice(0, 30) || 'Lainnya',
+      icon: String(r.icon || (base ? base.icon : '📘')).slice(0, 8) || '📘',
+      defaultMinutes: Math.max(1, Math.min(240, Math.round(Number(r.defaultMinutes)) || (base ? base.defaultMinutes : 30))),
+      variantOf: base ? base.code : null, order: Number(r.order) || 0, active: r.active !== false
+    });
+  }
+  function syncSubtests() {
+    let raw = null;
+    try { raw = localStorage.getItem(SUBTEST_KEY); } catch (e) { raw = null; }
+    if (raw === subtestRaw) return;
+    subtestRaw = raw;
+    let list = [];
+    try { list = JSON.parse(raw || '[]'); } catch (e) { list = []; }
+    const taken = new Set(BASE_SUBTESTS.map(b => b.name).concat(BASE_SUBTESTS.map(b => b.code)));
+    const custom = [];
+    (Array.isArray(list) ? list : []).map(cleanSubtestRec).filter(Boolean)
+      .sort((a, b) => a.order - b.order || a.name.localeCompare(b.name, 'id'))
+      .forEach(c => { if (taken.has(c.name) || taken.has(c.code)) return; taken.add(c.name); taken.add(c.code); custom.push(c); });
+    const active = [];
+    BASE_SUBTESTS.forEach(b => { active.push(b); custom.filter(c => c.active && c.variantOf === b.code).forEach(c => active.push(c)); });
+    custom.filter(c => c.active && !c.variantOf).forEach(c => active.push(c));
+    SUBTESTS.splice(0, SUBTESTS.length, ...active);
+    SUBTEST_NAMES.splice(0, SUBTEST_NAMES.length, ...active.map(x => x.name));
+    subtestAll = active.concat(custom.filter(c => !c.active));
+  }
   /* Seluruh format soal (urutan sama dengan js/qeditor.js FORMATS).
    * - "Benar/Salah Majemuk": beberapa pernyataan, tiap baris hanya Benar/Salah
    *   (statements[{text, value:boolean}], jawaban Array<Boolean>).
@@ -188,10 +238,10 @@
                  criteria: 'Masuk ke dashboard. Tidak dihitung sebagai aktivitas belajar.' },
     latihan:   { label: 'Latihan soal', icon: '🧮', learning: true, xp: 10, cap: 5, minSec: 30, minAnswered: 5,
                  criteria: 'Menjawab minimal 5 soal latihan dalam satu sesi (≥ 30 detik) lalu menekan Selesai.' },
-    miniquiz:  { label: 'Mini quiz', icon: '⚡', learning: true, xp: 15, cap: 3, minSec: 20, minAnswered: 5,
-                 criteria: 'Menjawab seluruh 5 soal mini quiz lalu mengumpulkannya (≥ 20 detik).' },
-    materi:    { label: 'Membaca materi', icon: '📖', learning: true, xp: 8, cap: 10, minSec: 40, oncePerRef: true,
-                 criteria: 'Membuka materi/pelajaran minimal 40 detik lalu menekan "Selesai dibaca". Satu materi hanya dihitung sekali.' },
+    /* Tidak lagi menjadi tantangan streak (ronde 22). Label dipertahankan untuk catatan lama;
+     * 'materi' tetap dipakai sebagai pewaktu "Tandai selesai" pelajaran Course Mandiri (DB.beginLearning). */
+    miniquiz:  { label: 'Mini quiz', icon: '⚡', learning: false, retired: true, xp: 0, cap: 0, criteria: 'Tidak lagi dihitung sebagai aktivitas streak.' },
+    materi:    { label: 'Membaca materi', icon: '📖', learning: false, retired: true, xp: 0, cap: 0, minSec: 40, criteria: 'Tidak lagi dihitung sebagai aktivitas streak.' },
     reading:   { label: 'Reading Text', icon: '📰', learning: true, xp: 15, cap: 3, minSec: 45,
                  criteria: 'Membaca teks (waktu minimal menyesuaikan panjang teks) dan menjawab semua soal pemahaman.' },
     tryout:    { label: 'Tryout / CBT', icon: '🖥️', learning: true, xp: 30, cap: 3, derived: true,
@@ -205,8 +255,16 @@
     tantangan: { label: 'Tantangan harian', icon: '🏆', learning: true, xp: 12, cap: 1, minSec: 5, minAnswered: 1,
                  criteria: 'Menjawab 1 soal tantangan akademik hari ini (sekali per hari).' },
     games:     { label: 'Games Area', icon: '🎮', learning: true, xp: 6, cap: 3, minSec: 20, minScore: 6,
-                 criteria: 'Menuntaskan 1 ronde game edukasi dengan skor minimal yang ditentukan.' }
+                 criteria: 'Menuntaskan 1 ronde game edukasi dengan skor minimal yang ditentukan.' },
+    katabaku:  { label: 'Kata Baku', icon: '🔤', learning: true, xp: 8, cap: 3, minSec: 40, minAnswered: 10,
+                 criteria: 'Menuntaskan minimal 10 kartu Kata Baku dalam satu sesi (≥ 40 detik).' },
+    eyd:       { label: 'Tantangan EYD', icon: '✍️', learning: true, xp: 12, cap: 2, minSec: 40, minAnswered: 5,
+                 criteria: 'Menjawab semua soal satu sesi Tantangan EYD V (minimal 5 soal, ≥ 40 detik).' },
+    vocab:     { label: 'Vocab Inggris', icon: '🗂️', learning: true, xp: 8, cap: 3, minSec: 40, minAnswered: 10,
+                 criteria: 'Menuntaskan minimal 10 flashcard vocab bahasa Inggris dalam satu sesi (≥ 40 detik).' }
   };
+  /* Cakupan reset program gamifikasi (dibagi dengan server lewat js/sync-catalog.js). */
+  const GAMI_SCOPES = global.LMSSyncCatalog.GAMI_SCOPES;
   /* Token sesi aktivitas hanya hidup di memori halaman (tidak di localStorage):
    * durasi dihitung dari waktu token diterbitkan, bukan dari angka kiriman klien. */
   const learningTokens = new Map();
@@ -220,6 +278,7 @@
     const base = [LOG_PEPPER, e.prev, e.id, e.userId, e.type, e.refId, e.day, e.at, e.xp, e.learning ? 1 : 0].join('|');
     return fnv1a(base) + fnv1a(base.split('').reverse().join(''));
   }
+  const QH_MAX = 6000;           // batas entri riwayat jawaban per mentee (lihat DB.qhRecord)
   function sessionActor() {
     try { return JSON.parse(localStorage.getItem('lms_session') || 'null'); } catch (e) { return null; }
   }
@@ -233,12 +292,13 @@
   const PAYMENT_KINDS = [
     { key: 'spp',          label: 'SPP / Biaya Kelas', icon: '📚', fine: false },
     { key: 'pendaftaran',  label: 'Biaya Pendaftaran', icon: '📝', fine: false },
-    { key: 'denda',        label: 'Denda Siswa',       icon: '⚠️', fine: true  },
+    { key: 'denda',        label: 'Denda Mentee',       icon: '⚠️', fine: true  },
     { key: 'lainnya',      label: 'Pemasukan Lain',    icon: '💼', fine: false }
   ];
   const FINE_REASONS = [
     'Terlambat membayar SPP',
     'Terlambat masuk kelas',
+    'Melebihi batas ketidakhadiran',
     'Tidak mengerjakan tugas',
     'Melanggar aturan kelas',
     'Melanggar aturan ujian / CBT',
@@ -261,6 +321,24 @@
   ];
   const ATT_KEYS = ATT_STATUSES.map(s => s.key);
 
+  /* ===== Status pendidikan mentee (dasar batas ketidakhadiran & denda) =====
+   * Gap year sambil bekerja tidak dibatasi dan tidak dikenai sanksi.
+   * Batas status lain diatur admin di Pengaturan → Batas Ketidakhadiran (absencePolicy). */
+  const EDU_STATUSES = [
+    { key: 'sma12',         label: 'Kelas 12 SMA/SMK/MA',          short: 'Kelas 12' },
+    { key: 'gapyear',       label: 'Gap year (tidak bekerja)',     short: 'Gap year' },
+    { key: 'gapyear_kerja', label: 'Gap year sambil bekerja',      short: 'Gap year · bekerja', exempt: true },
+    { key: 'semi_gapyear',  label: 'Semi gap year (sambil kuliah)', short: 'Semi gap year' }
+  ];
+  const ABSENCE_DEFAULT = {
+    period: 'month',                        // month = dihitung ulang tiap bulan | program = sepanjang program
+    statuses: ['alfa'],                     // status presensi yang dihitung sebagai ketidakhadiran
+    limits: { sma12: 3, gapyear: 3, semi_gapyear: 4 },   // null = tanpa batas
+    unsetLimit: null,                       // mentee yang status pendidikannya belum diisi
+    fineAmount: 0,                          // 0 = hanya deteksi, tanpa tagihan denda
+    fineMode: 'per'                         // per = × jumlah kelebihan | flat = sekali per periode
+  };
+
   /* ===== Migrasi skema =====
    * Versi skema TERPISAH dari penanda seed. Menaikkan penanda seed akan
    * menghapus seluruh data pengguna, sedangkan migrasi ini hanya menambah
@@ -280,11 +358,13 @@
   };
 
   function subtestByName(name) {
-    return SUBTESTS.find(s => s.name === name) || null;
+    syncSubtests();
+    return subtestAll.find(s => s.name === name) || null;
   }
-  /** Urutan subtest sesuai UTBK; subtest tak dikenal ditaruh di akhir. */
+  /** Urutan subtest sesuai UTBK (varian tepat setelah induknya); subtest tak dikenal ditaruh di akhir. */
   function subtestOrder(name) {
-    const i = SUBTEST_NAMES.indexOf(name);
+    syncSubtests();
+    const i = subtestAll.findIndex(s => s.name === name);
     return i === -1 ? 999 : i;
   }
 
@@ -331,8 +411,8 @@
       }
       return { options: opts, correctIndex: opts.indexOf(correct) };
     };
-    const PU = SUBTESTS[0].name, PPU = SUBTESTS[1].name, PBM = SUBTESTS[2].name;
-    const PK = SUBTESTS[3].name, LBIND = SUBTESTS[4].name, LBING = SUBTESTS[5].name, PM = SUBTESTS[6].name;
+    const PU = BASE_SUBTESTS[0].name, PPU = BASE_SUBTESTS[1].name, PBM = BASE_SUBTESTS[2].name;
+    const PK = BASE_SUBTESTS[3].name, LBIND = BASE_SUBTESTS[4].name, LBING = BASE_SUBTESTS[5].name, PM = BASE_SUBTESTS[6].name;
 
     /* ---------- Pengetahuan Kuantitatif: aritmetika cepat (30 soal) ---------- */
     const arith = [
@@ -521,6 +601,16 @@
     return out;
   }
 
+  /** Notifikasi terjadwal (showAt) atau milik tryout yang belum/tidak lagi terbit disembunyikan. */
+  function notifShown(n, now) {
+    if (Number(n.showAt) > now) return false;
+    if (n.tryoutId) {
+      const c = findById(KEYS.cbts, n.tryoutId);
+      if (!c || c.status !== 'published' || (Number(c.publishAt) || 0) > now) return false;
+    }
+    return true;
+  }
+
   /** Format tanggal YYYY-MM-DD dari timestamp/Date. */
   function ymdOf(ts) {
     const d = ts instanceof Date ? ts : new Date(ts);
@@ -550,16 +640,16 @@
     const users = [
       { id: 'u_admin', role: 'admin', username: 'admin', password: 'admin123', name: 'Administrator', email: 'admin@rubela.edu' },
       { id: 'u_guru1', role: 'guru', username: 'guru1', password: 'guru123', name: 'Bu Maria Simbolon', email: 'maria@rubela.edu',
-        subject: SUBTESTS[3].name, whatsapp: '081311110001', salaryRate: 3000000, status: 'Aktif',
+        subject: BASE_SUBTESTS[3].name, whatsapp: '081311110001', salaryRate: 3000000, status: 'Aktif',
         teachDays: ['Senin', 'Kamis'], teachTime: '16:00' },
       { id: 'u_guru2', role: 'guru', username: 'guru2', password: 'guru123', name: 'Bu Irana Dewi', email: 'irana@rubela.edu',
-        subject: SUBTESTS[3].name, whatsapp: '081311110002', salaryRate: 2900000, status: 'Aktif',
+        subject: BASE_SUBTESTS[3].name, whatsapp: '081311110002', salaryRate: 2900000, status: 'Aktif',
         teachDays: ['Selasa', 'Jumat'], teachTime: '16:00' },
       { id: 'u_guru3', role: 'guru', username: 'guru3', password: 'guru123', name: 'Pak Budi Santoso', email: 'budi@rubela.edu',
-        subject: SUBTESTS[0].name, whatsapp: '081311110003', salaryRate: 3100000, status: 'Aktif',
+        subject: BASE_SUBTESTS[0].name, whatsapp: '081311110003', salaryRate: 3100000, status: 'Aktif',
         teachDays: ['Rabu'], teachTime: '19:00' },
       { id: 'u_guru4', role: 'guru', username: 'guru4', password: 'guru123', name: 'Bu Sari Wulandari', email: 'sari@rubela.edu',
-        subject: SUBTESTS[4].name, whatsapp: '081311110004', salaryRate: 2800000, status: 'Aktif',
+        subject: BASE_SUBTESTS[4].name, whatsapp: '081311110004', salaryRate: 2800000, status: 'Aktif',
         teachDays: ['Sabtu'], teachTime: '09:00' },
 
       /* ===== Siswa =====
@@ -592,36 +682,36 @@
      * "Kelas 11 - PK bersama Bu Irana" adalah dua kelas berbeda.
      */
     const courses = [
-      { id: 'c_pk_11a', subtest: SUBTESTS[3].name, label: '',
+      { id: 'c_pk_11a', subtest: BASE_SUBTESTS[3].name, label: '',
         mainClasses: ['Kelas 11-A'], teacherIds: ['u_guru1'], teacherId: 'u_guru1',
-        title: 'Kelas 11-A • Pengetahuan Kuantitatif (PK) — Bu Maria Simbolon',
+        title: 'Kelas 11-A • Pengetahuan Kuantitatif (PK)',
         description: 'Kelas Pengetahuan Kuantitatif untuk Kelas 11-A. Fokus aljabar, barisan, dan logika bilangan.',
         category: 'TPS', price: 500000, password: 'pk2026',
         schedule: { days: ['Senin', 'Kamis'], time: '16:00', endTime: '17:30', startDate: ymdOf(now), sessions: 16 },
         meetingLink: 'https://meet.google.com/abc-defg-hij',
         createdAt: now - DAY * 10 },
 
-      { id: 'c_pk_11b', subtest: SUBTESTS[3].name, label: '',
+      { id: 'c_pk_11b', subtest: BASE_SUBTESTS[3].name, label: '',
         mainClasses: ['Kelas 11-B'], teacherIds: ['u_guru2'], teacherId: 'u_guru2',
-        title: 'Kelas 11-B • Pengetahuan Kuantitatif (PK) — Bu Irana Dewi',
+        title: 'Kelas 11-B • Pengetahuan Kuantitatif (PK)',
         description: 'Kelas Pengetahuan Kuantitatif untuk Kelas 11-B dengan pendekatan latihan intensif.',
         category: 'TPS', price: 500000, password: '',
         schedule: { days: ['Selasa', 'Jumat'], time: '16:00', endTime: '17:30', startDate: ymdOf(now), sessions: 16 },
         meetingLink: 'https://zoom.us/j/1234567890',
         createdAt: now - DAY * 9 },
 
-      { id: 'c_pu_12', subtest: SUBTESTS[0].name, label: 'Gabungan',
+      { id: 'c_pu_12', subtest: BASE_SUBTESTS[0].name, label: 'Gabungan',
         mainClasses: ['Kelas 12-A'], teacherIds: ['u_guru3', 'u_guru1'], teacherId: 'u_guru3',
-        title: 'Kelas 12-A • Penalaran Umum (PU) — Pak Budi & Bu Maria',
+        title: 'Kelas 12-A • Penalaran Umum (PU)',
         description: 'Kelas Penalaran Umum gabungan dua tutor untuk Kelas 12-A.',
         category: 'TPS', price: 550000, password: '',
         schedule: { days: ['Rabu'], time: '19:00', endTime: '20:30', startDate: ymdOf(now), sessions: 12 },
         meetingLink: 'https://meet.google.com/xyz-1234-abc',
         createdAt: now - DAY * 8 },
 
-      { id: 'c_lbind_10', subtest: SUBTESTS[4].name, label: '',
+      { id: 'c_lbind_10', subtest: BASE_SUBTESTS[4].name, label: '',
         mainClasses: ['Kelas 10-A'], teacherIds: ['u_guru4'], teacherId: 'u_guru4',
-        title: 'Kelas 10-A • Literasi dalam Bahasa Indonesia — Bu Sari Wulandari',
+        title: 'Kelas 10-A • Literasi dalam Bahasa Indonesia',
         description: 'Literasi Bahasa Indonesia untuk Kelas 10-A: pemahaman bacaan dan penalaran teks.',
         category: 'Literasi', price: 450000, password: '',
         schedule: { days: ['Sabtu'], time: '09:00', endTime: '10:30', startDate: ymdOf(now), sessions: 12 },
@@ -682,7 +772,7 @@
     ];
 
     // Bank soal — memakai nama subtest UTBK resmi agar bisa dikelompokkan
-    const N = (code) => SUBTESTS.find(s => s.code === code).name;
+    const N = (code) => BASE_SUBTESTS.find(s => s.code === code).name;
     const questions = [
       /* ---- Penalaran Umum (PU) ---- */
       { id: 'q_pu1', authorId: 'u_guru3', subject: N('PU'), questionType: 'Pilihan Ganda', difficulty: 'sedang',
@@ -873,7 +963,7 @@
           topic: 'Aljabar Dasar & Persamaan', status: 'fixed' },
         { courseId: 'c_pk_11b', teacherId: 'u_guru2', offset: 4, time: '16:00', endTime: '17:30',
           topic: 'Pertidaksamaan', status: 'draft' },
-        { courseId: 'c_pu_12', teacherId: 'u_guru3', offset: 2, time: '19:00', endTime: '20:30',
+        { courseId: 'c_pu_12', teacherId: 'u_guru3', teacherIds: ['u_guru3', 'u_guru1'], offset: 2, time: '19:00', endTime: '20:30',
           topic: 'Silogisme & Penarikan Kesimpulan', status: 'fixed' },
         { courseId: 'c_pu_12', teacherId: 'u_guru3', offset: 9, time: '19:00', endTime: '20:30',
           topic: 'Pola Bilangan & Analitik', status: 'draft' },
@@ -886,6 +976,7 @@
           id: 'plan_' + (i + 1),
           courseId: pl.courseId,
           teacherId: pl.teacherId,
+          teacherIds: pl.teacherIds || [pl.teacherId],
           date: ymdOf(now + pl.offset * DAY),
           time: pl.time,
           endTime: pl.endTime,
@@ -1106,6 +1197,7 @@
       });
       if (changed) save(KEYS.users, users);
       if (localStorage.getItem('lms_verses') == null) save('lms_verses', seedVerses());
+      // Reading Text contoh dipindahkan ke Teks Bacaan Bank Soal setelah DB siap (lihat akhir berkas).
       if (localStorage.getItem('lms_reading_texts') == null) save('lms_reading_texts', seedReadingTexts());
       if (localStorage.getItem('lms_hub_courses') == null) save('lms_hub_courses', seedHubCourses());
     }
@@ -1115,6 +1207,31 @@
 
   // Generic helpers
   function getAll(key) { return load(key, []); }
+
+  /**
+   * Judul kelas tanpa nama tutor. Kelas lama menyimpan judul buatan otomatis
+   * "Kelas 11-A • PK • Bu A & Pak B" atau "Kelas 11-A • PK — Bu A". Nama tutor
+   * ditampilkan di kolom/label tutor sendiri, jadi judul cukup kelas + subtest.
+   */
+  function cleanCourseTitle(course) {
+    if (!course) return '';
+    const st = subtestByName(course.subtest);
+    const mains = (course.mainClasses || []).join(', ');
+    const auto = [mains, st ? st.short : course.subtest].filter(Boolean).join(' • ');
+    const raw = String(course.title || '').replace(/\s+/g, ' ').trim();
+    if (!raw) return auto || 'Kelas';
+    const low = (x) => String(x || '').toLowerCase().trim();
+    const subNames = (st ? [st.name, st.short, st.code] : [course.subtest]).filter(Boolean).map(low);
+    const hasSub = (x) => subNames.some(n => n && low(x).includes(n));
+    let base = raw;
+    const dash = raw.split(/\s+[—–]\s+/);
+    if (dash.length > 1 && (hasSub(dash[0]) || (mains && low(dash[0]).includes(low(mains))))) base = dash[0];
+    const parts = base.split(/\s*•\s*/);
+    if (parts.length >= 3 && subNames.includes(low(parts[1]))) base = parts.slice(0, 2).join(' • ');
+    else if (parts.length >= 2 && /\s&\s/.test(parts[parts.length - 1]) && !hasSub(parts[parts.length - 1])) base = parts.slice(0, -1).join(' • ');
+    return base || auto || 'Kelas';
+  }
+  const withCleanTitle = (c) => (c && c.title !== cleanCourseTitle(c) ? Object.assign({}, c, { title: cleanCourseTitle(c) }) : c);
   function setAll(key, list) { save(key, list); }
   function findById(key, id) { return getAll(key).find(x => x.id === id) || null; }
   function add(key, record) {
@@ -1134,6 +1251,69 @@
   }
   function remove(key, id) {
     setAll(key, getAll(key).filter(x => x.id !== id));
+  }
+
+  /** Durasi tetap satu pertemuan kelas (menit). */
+  const PLAN_MINUTES = 90;
+  /** Rapikan rencana kelas: teacherIds unik (tutor utama = teacherId), jam selesai = mulai + 90 menit. */
+  function normPlan(p) {
+    const out = Object.assign({}, p);
+    if (Array.isArray(out.teacherIds)) {
+      out.teacherIds = [...new Set(out.teacherIds.filter(Boolean).map(String))];
+      out.teacherId = out.teacherIds[0] || null;
+    } else if (Object.prototype.hasOwnProperty.call(out, 'teacherId')) {
+      out.teacherIds = out.teacherId ? [out.teacherId] : [];
+    }
+    if (Object.prototype.hasOwnProperty.call(out, 'time') && out.time) {
+      const m = /^(\d{1,2}):(\d{2})$/.exec(String(out.time));
+      if (m) {
+        const end = Math.min(24 * 60 - 1, Number(m[1]) * 60 + Number(m[2]) + PLAN_MINUTES);
+        out.endTime = String(Math.floor(end / 60)).padStart(2, '0') + ':' + String(end % 60).padStart(2, '0');
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Ubah pendaftaran sekaligus (satu kali baca & tulis).
+   * adds:    [{ courseId, studentId, via }]  — dilewati bila sudah terdaftar
+   * removes: [{ courseId, studentId, onlyMain }] — onlyMain: pendaftaran perorangan dipertahankan
+   */
+  function changeEnrollments(adds, removes) {
+    let list = getAll(KEYS.enrollments);
+    const removed = [];
+    if (removes.length) {
+      const drop = new Map(removes.map(r => [r.courseId + '|' + r.studentId, r]));
+      list = list.filter(e => {
+        const r = drop.get(e.courseId + '|' + e.studentId);
+        if (!r || (r.onlyMain && e.via && e.via !== 'main')) return true;
+        removed.push(e);
+        return false;
+      });
+    }
+    const have = new Set(list.map(e => e.courseId + '|' + e.studentId));
+    const added = [];
+    const now = Date.now();
+    adds.forEach(a => {
+      const k = a.courseId + '|' + a.studentId;
+      if (have.has(k)) return;
+      have.add(k);
+      const rec = { id: uid('enr'), courseId: a.courseId, studentId: a.studentId, enrolledAt: now, via: a.via || 'manual' };
+      list.push(rec);
+      added.push(rec);
+    });
+    if (added.length || removed.length) setAll(KEYS.enrollments, list);
+    return { added, removed };
+  }
+  /** Kelas utama sebuah kelas subtest berubah: daftarkan yang baru, lepas yang dihapus. */
+  function applyCourseMainClasses(courseId, prev, next) {
+    const gone = prev.filter(k => !next.includes(k));
+    const fresh = next.filter(k => !prev.includes(k));
+    const students = getAll(KEYS.users).filter(u => u.role === 'siswa' && u.kelas);
+    return changeEnrollments(
+      students.filter(s => next.includes(s.kelas)).map(s => ({ courseId, studentId: s.id, via: 'main' })),
+      gone.length ? students.filter(s => gone.includes(s.kelas) && !fresh.includes(s.kelas)).map(s => ({ courseId, studentId: s.id, onlyMain: true })) : []
+    );
   }
 
   /** Tambahkan satu catatan aktivitas ke rantai milik pengguna (dipakai internal). */
@@ -1189,6 +1369,39 @@
   /** Bagian yang belum lengkap dari sebuah soal kuis; null bila valid. */
 
   /** Tipe akses course (gratis/berbayar) + tujuan pembayaran. Record lama tanpa accessType = gratis. */
+  /** Validasi & normalisasi kurikulum course mandiri (dipakai admin dan tutor course). */
+  function validateHubSections(sections) {
+    sections.forEach((sec, si) => {
+      if (!String(sec.title || '').trim()) throw new Error(`Bab ${si + 1} belum diberi judul.`);
+      (sec.lessons || []).forEach((l, li) => {
+        const at = `${si + 1}.${li + 1}`;
+        if (!String(l.title || '').trim()) throw new Error(`Pelajaran ${at} belum diberi judul.`);
+        if (!['article', 'video', 'pdf', 'link', 'quiz'].includes(l.type)) throw new Error(`Jenis pelajaran ${at} tidak valid.`);
+        if ((l.type === 'video' || l.type === 'link' || l.type === 'pdf') && l.url && !/^https:\/\//i.test(l.url)) {
+          throw new Error(`Tautan pelajaran ${at} harus diawali https://`);
+        }
+        if (l.type === 'quiz') {
+          const qs = l.questions || [];
+          if (!qs.length) throw new Error(`Kuis ${at} belum memiliki soal.`);
+          if (qs.length > 60) throw new Error(`Kuis ${at} maksimal 60 soal.`);
+          qs.forEach((q, qi) => {
+            const prob = hubQuestionProblem(q);
+            if (prob) throw new Error(`Kuis ${at} soal ${qi + 1} belum lengkap: ${prob}.`);
+          });
+          if (!qs.some(q => hubQType(q) !== 'Esai')) {
+            throw new Error(`Kuis ${at} membutuhkan minimal satu soal yang dinilai otomatis (selain Esai).`);
+          }
+        }
+        // Normalisasi angka agar data lama & baru konsisten
+        l.durationMin = Math.max(0, Math.min(600, Math.round(Number(l.durationMin) || 0)));
+        l.dripDays = Math.max(0, Math.min(365, Math.round(Number(l.dripDays) || 0)));
+        // Waktu minimal hanya untuk pelajaran non-kuis (kuis selesai bila lulus).
+        if (l.type !== 'quiz' && l.minSec != null && l.minSec !== '') l.minSec = Math.max(0, Math.min(7200, Math.round(Number(l.minSec) || 0)));
+        else delete l.minSec;
+      });
+    });
+  }
+
   function normHubAccess(rec) {
     if (rec.accessType !== 'paid') return { accessType: 'free', price: 0, payment: null };
     const price = Math.round(Number(rec.price));
@@ -1301,15 +1514,18 @@
 
   let batchMemo = { sid: null, at: 0, batch: null };
 
+  const passageKeyCache = new Map();   // isi HTML teks bacaan -> teks polos (dibandingkan berulang saat impor)
   const DB = {
     KEYS, uid, periodKey,
 
     /* ===== Konstanta bersama ===== */
-    SUBTESTS, SUBTEST_NAMES, QUESTION_TYPES, DIFFICULTIES, ALL_CLASSES,
+    get SUBTESTS() { syncSubtests(); return SUBTESTS; },
+    get SUBTEST_NAMES() { syncSubtests(); return SUBTEST_NAMES; },
+    BASE_SUBTESTS, QUESTION_TYPES, DIFFICULTIES, ALL_CLASSES,
     MATRIX_DEFAULT_COLS, MATRIX_MAX_COLS,
     qMatrixColumns, qMatrixKeys, qMatrixAnswer, qBoolAnswer, qAnswerText, qKeyText,
     subtestByName, subtestOrder, DAY_NAMES, PLAN_STATUS, ymdOf,
-    PAYMENT_KINDS, FINE_REASONS, CONTENT_KINDS, ADMIN_OWNER,
+    PAYMENT_KINDS, FINE_REASONS, CONTENT_KINDS, ADMIN_OWNER, EDU_STATUSES,
 
     /* ===== Pengaturan aplikasi ===== */
     getSettings: () => Object.assign({
@@ -1359,13 +1575,21 @@
       /* ===== Kehadiran ===== */
       attendanceThreshold: 75,
       attendanceExcusedPolicy: 'count',
+      absencePolicy: null,            // null = bawaan (lihat ABSENCE_DEFAULT & DB.absencePolicy)
       /* ===== Ulang tahun ===== */
       birthdayEnabled: true,
       birthdayPoints: 50,
       birthdayModeration: 'post',   // 'post' = langsung tampil, 'pre' = tunggu persetujuan
       birthdayMessage: 'Selamat ulang tahun dari keluarga besar Rubela! Terus semangat berjuang menuju PTN impianmu. 🎓',
-      /* ===== Streak & gamifikasi ===== */
-      streakEnabled: true,
+      /* ===== Streak & gamifikasi =====
+       * Status program (Streak, Arena Belajar, Game Battle) diatur lewat DB.gamiState:
+       *   gamiStatus 'live' | 'paused' | 'scheduled' (gamiLaunchAt), gamiPauseNote = pesan untuk mentee,
+       *   gamiResetAt = batas awal hitungan (aktivitas sebelum waktu ini tidak dihitung lagi). */
+      gamiStatus: '',                      // '' = data lama (mengikuti streakEnabled)
+      gamiLaunchAt: 0,
+      gamiPauseNote: '',
+      gamiResetAt: {},                    // { streak, arena, games, belajar } → ms
+      gamiLaunchedAt: 0,
       streakTimezoneMode: 'lms',          // 'lms' = zona LMS, 'user' = zona pilihan pengguna
       lmsTimezone: 'WIB',
       streakMinActivities: 1,             // aktivitas belajar sah minimal per hari
@@ -1379,7 +1603,7 @@
       streakFreezeMonthlyLimit: 2,        // pemakaian maksimal per bulan
       streakProgramDays: 174,             // durasi batch
       streakProgramExtraDays: 0,          // perpanjangan oleh admin
-      streakProgramStart: '',             // YYYY-MM-DD; kosong = tanggal mulai tahun akademik aktif / hari pertama aktivitas
+      streakProgramStart: '',             // YYYY-MM-DD; kosong = hari peluncuran program / hari pertama aktivitas
       streakMilestones: null,             // null = bawaan (lihat STREAK_MILESTONES)
       streakUniversities: null,           // null = bawaan (lihat STREAK_UNIVERSITIES)
       streakLeaderboardEnabled: true,
@@ -1387,6 +1611,9 @@
       streakLeaderboardScope: 'all',      // all | kelas
       streakLeaderboardSize: 10,
       streakLeaderboardPrivacy: 'optin',  // optin = hanya yang mengizinkan; all = semua (nama lain disamarkan)
+      /* ===== Kosakata Arena (js/vocab.js) ===== */
+      vocabEnabled: true,
+      vocabSessionSize: 20,               // kartu per sesi (10–50)
       /* ===== Mesin Waktu ===== */
       capsuleEnabled: true,
       capsuleMaxPerUser: 20,
@@ -1467,58 +1694,109 @@
       return course.teacherId ? [course.teacherId] : [];
     },
     courseTeachers: (course) => DB.courseTeacherIds(course).map(id => findById(KEYS.users, id)).filter(Boolean),
-    /** Nama tampilan kelas: "Kelas 11-A • PK — Bu Maria" (dibangun bila kosong). */
-    courseTitle: (course) => {
-      if (!course) return '-';
-      if (course.title && course.title.trim()) return course.title;
-      const st = subtestByName(course.subtest);
-      const mains = (course.mainClasses || []).join(', ');
-      const tutors = DB.courseTeachers(course).map(t => t.name).join(' & ');
-      return [mains, st ? st.short : course.subtest, tutors].filter(Boolean).join(' • ');
+    /** Nama lengkap semua tutor kelas: "Andi, Budi & Citra" ('' bila belum ada). */
+    courseTutorNames: (course) => {
+      const n = DB.courseTeachers(course).map(t => String(t.name || '').trim()).filter(Boolean);
+      return n.length <= 1 ? (n[0] || '') : `${n.slice(0, -1).join(', ')} & ${n[n.length - 1]}`;
+    },
+    /** Nama tampilan kelas: "Kelas 11-A • PK" (tanpa nama tutor). */
+    courseTitle: (course) => (course ? cleanCourseTitle(course) : '-'),
+    /** Tanda singkat kartu kelas: kode subtest (PK, PU, …). Huruf pertama judul selalu "K" untuk "Kelas …". */
+    courseMark: (course) => {
+      const st = course && subtestByName(course.subtest);
+      if (st && st.short) return st.short.slice(0, 4);
+      const t = String((course && (course.subtest || course.title)) || '?').replace(/^kelas\s+/i, '').trim();
+      return (t.slice(0, 1) || '?').toUpperCase();
+    },
+    /** Ringkasan tutor untuk label sempit: "Nailul, Davi +5". */
+    courseTutorsShort: (course, max) => {
+      // "Bu Maria Simbolon" -> "Bu Maria": sapaan saja (Bu/Pak/Kak) tidak cukup untuk membedakan tutor.
+      const HON = /^(bu|ibu|pak|bapak|kak|mas|mbak|bang|sdr|sdri|dr|drs|ir|prof)\.?$/i;
+      const short = (name) => { const w = String(name || '').trim().split(/\s+/).filter(Boolean); return (HON.test(w[0] || '') ? w.slice(0, 2) : w.slice(0, 1)).join(' '); };
+      const names = DB.courseTeachers(course).map(t => short(t.name)).filter(Boolean);
+      const n = max || 2;
+      if (!names.length) return '';
+      return names.length <= n ? names.join(', ') : `${names.slice(0, n).join(', ')} +${names.length - n}`;
     },
     /** Ringkasan jadwal: "Senin, Kamis • 16:00–17:30". */
     courseScheduleLabel: (course) => {
       const s = course && course.schedule;
       if (!s) return '-';
       const days = (s.days || []).join(', ');
-      const time = s.time ? (s.endTime ? `${s.time}–${s.endTime}` : s.time) : '';
+      // Setiap pertemuan 90 menit: jam selesai dihitung dari jam mulai (data lama tetap tampil benar).
+      const time = s.time ? `${s.time}–${DB.planEndFor(s.time)}` : '';
       return [days, time].filter(Boolean).join(' • ') || '-';
     },
 
     /* ===== Enrolment berbasis kelas utama ===== */
-    /** Daftarkan seluruh siswa pada satu kelas utama ke sebuah kelas subtest. */
-    enrollMainClass: (courseId, kelas) => {
-      let added = 0;
-      DB.getStudentsByMainClass(kelas).forEach(s => {
-        if (!DB.isEnrolled(courseId, s.id)) { DB.enroll(courseId, s.id); added++; }
-      });
-      return added;
-    },
-    unenrollMainClass: (courseId, kelas) => {
-      let removed = 0;
-      DB.getStudentsByMainClass(kelas).forEach(s => {
-        if (DB.isEnrolled(courseId, s.id)) { DB.unenroll(courseId, s.id); removed++; }
-      });
-      return removed;
-    },
-    /** Samakan daftar kelas utama sebuah kelas subtest dengan enrolmennya. */
+    /* Pendaftaran yang mengikuti kelas utama ditandai via:'main'. Pendaftaran
+     * perorangan (mentee bergabung sendiri = 'self', admin/tutor = 'manual')
+     * tidak ikut dilepas saat kelas utama berubah. Data lama tanpa `via`
+     * diperlakukan seperti 'main'. */
+    /** Kelas subtest yang memuat kelas utama `kelas`. */
+    coursesOfMainClass: (kelas) => (kelas ? getAll(KEYS.courses).filter(c => (c.mainClasses || []).includes(kelas)) : []),
+    /** Daftarkan seluruh mentee sebuah kelas utama ke satu kelas subtest. */
+    enrollMainClass: (courseId, kelas) =>
+      changeEnrollments(DB.getStudentsByMainClass(kelas).map(s => ({ courseId, studentId: s.id, via: 'main' })), []).added.length,
+    /** Lepas mentee kelas utama `kelas` dari satu kelas subtest (pendaftaran perorangan tetap). */
+    unenrollMainClass: (courseId, kelas) =>
+      changeEnrollments([], DB.getStudentsByMainClass(kelas).map(s => ({ courseId, studentId: s.id, onlyMain: true }))).removed.length,
+    /** Samakan daftar kelas utama sebuah kelas subtest dengan pendaftarannya. */
     syncCourseMainClasses: (courseId, mainClasses) => {
       const course = findById(KEYS.courses, courseId);
       if (!course) return null;
       const next = [...new Set(mainClasses || [])];
-      const prev = course.mainClasses || [];
-      prev.filter(k => !next.includes(k)).forEach(k => DB.unenrollMainClass(courseId, k));
-      let added = 0;
-      next.forEach(k => { added += DB.enrollMainClass(courseId, k); });
+      const res = applyCourseMainClasses(courseId, course.mainClasses || [], next);
       update(KEYS.courses, courseId, { mainClasses: next });
-      return { added, mainClasses: next };
+      return { added: res.added.length, removed: res.removed.length, mainClasses: next };
+    },
+    /**
+     * Samakan pendaftaran seorang mentee dengan kelas utamanya: masuk ke semua
+     * kelas subtest kelas utama sekarang, keluar dari kelas subtest kelas utama
+     * lama (kecuali kelas itu juga memuat kelas utama baru).
+     * @returns {{added: string[], removed: string[]}} id kelas subtest
+     */
+    syncStudentMainClass: (studentId, prevKelas) => {
+      const st = findById(KEYS.users, studentId);
+      if (!st || st.role !== 'siswa') return { added: [], removed: [] };
+      const next = st.kelas || '';
+      const courses = getAll(KEYS.courses);
+      const adds = next ? courses.filter(c => (c.mainClasses || []).includes(next)).map(c => ({ courseId: c.id, studentId, via: 'main' })) : [];
+      const drops = prevKelas && prevKelas !== next
+        ? courses.filter(c => (c.mainClasses || []).includes(prevKelas) && !(next && (c.mainClasses || []).includes(next)))
+          .map(c => ({ courseId: c.id, studentId, onlyMain: true }))
+        : [];
+      const res = changeEnrollments(adds, drops);
+      return { added: res.added.map(e => e.courseId), removed: res.removed.map(e => e.courseId) };
+    },
+    /**
+     * Perbaikan sekali jalan (admin): mentee yang kelas utamanya tercantum di
+     * kelas subtest tetapi belum terdaftar (bug lama saat akun baru dibuat).
+     */
+    repairMainClassEnrollments: () => {
+      const students = getAll(KEYS.users).filter(u => u.role === 'siswa' && u.kelas && (u.status || 'Aktif') !== 'Dikeluarkan');
+      const adds = [];
+      getAll(KEYS.courses).forEach(c => (c.mainClasses || []).forEach(k => students.forEach(s => {
+        if (s.kelas === k) adds.push({ courseId: c.id, studentId: s.id, via: 'main' });
+      })));
+      return changeEnrollments(adds, []).added.length;
     },
 
-    /* ===== War Jadwal Kelas (rencana kelas) ===== */
+    /* ===== War Jadwal Kelas (rencana kelas) =====
+     * Satu pertemuan boleh diajar lebih dari satu tutor: `teacherIds` (urutan =
+     * tutor utama dulu). `teacherId` tetap diisi tutor pertama untuk data lama. */
+    planTeacherIds: (plan) => {
+      if (!plan) return [];
+      if (Array.isArray(plan.teacherIds) && plan.teacherIds.length) return plan.teacherIds;
+      return plan.teacherId ? [plan.teacherId] : [];
+    },
+    planTeachers: (plan) => DB.planTeacherIds(plan).map(id => findById(KEYS.users, id)).filter(Boolean),
+    /** "Bu Maria & Pak Budi" (nama lengkap, untuk kartu & presensi). */
+    planTeacherNames: (plan, sep) => DB.planTeachers(plan).map(u => u.name).join(sep || ' & '),
     getClassPlans: () => getAll(KEYS.classPlans),
     getClassPlan: (id) => findById(KEYS.classPlans, id),
     getClassPlansByCourse: (cid) => getAll(KEYS.classPlans).filter(p => p.courseId === cid),
-    getClassPlansByTeacher: (tid) => getAll(KEYS.classPlans).filter(p => p.teacherId === tid),
+    getClassPlansByTeacher: (tid) => getAll(KEYS.classPlans).filter(p => DB.planTeacherIds(p).includes(tid)),
     getClassPlansByDate: (ymd) => getAll(KEYS.classPlans).filter(p => p.date === ymd),
     getClassPlansInRange: (fromYmd, toYmd) => getAll(KEYS.classPlans)
       .filter(p => p.date >= fromYmd && p.date <= toYmd)
@@ -1530,12 +1808,88 @@
         .filter(p => cids.includes(p.courseId))
         .sort((a, b) => (a.date + (a.time || '')).localeCompare(b.date + (b.time || '')));
     },
-    addClassPlan: (p) => add(KEYS.classPlans, Object.assign({
+    addClassPlan: (p) => add(KEYS.classPlans, normPlan(Object.assign({
       status: 'draft', topic: '', note: '', meetingLink: '',
       confirmedAt: null, createdAt: Date.now(), updatedAt: Date.now()
-    }, p)),
-    updateClassPlan: (id, patch) => update(KEYS.classPlans, id, Object.assign({ updatedAt: Date.now() }, patch)),
-    deleteClassPlan: (id) => remove(KEYS.classPlans, id),
+    }, p))),
+    updateClassPlan: (id, patch) => update(KEYS.classPlans, id, normPlan(Object.assign({ updatedAt: Date.now() }, patch))),
+    /** Hapus pertemuan beserta presensi sesi itu. Mengembalikan salinan { plan, attendance } untuk "Urungkan". */
+    deleteClassPlan: (id) => {
+      const pl = findById(KEYS.classPlans, id);
+      if (!pl) return null;
+      const att = DB.planAttendance(pl);
+      if (att.length) {
+        const drop = new Set(att.map(a => a.id));
+        setAll(KEYS.attendance, getAll(KEYS.attendance).filter(a => !drop.has(a.id)));
+      }
+      remove(KEYS.classPlans, id);
+      return { plan: pl, attendance: att };
+    },
+    /**
+     * Pratinjau pemindahan pertemuan ke kelas subtest lain (mis. tutor mengajar PK tetapi
+     * yang terpilih PM). Presensi mentee yang terdaftar di kelas tujuan ikut pindah; yang
+     * tidak terdaftar di sana dilepas. Presensi tutor ikut bila tutornya mengajar sesi itu.
+     */
+    planMovePreview: (planId, toCourseId, teacherIds) => {
+      const pl = findById(KEYS.classPlans, planId);
+      const to = findById(KEYS.courses, toCourseId);
+      if (!pl || !to) return null;
+      const enrolled = new Set(getAll(KEYS.enrollments).filter(e => e.courseId === to.id).map(e => e.studentId));
+      const team = new Set((teacherIds && teacherIds.length ? teacherIds : DB.planTeacherIds(pl)).concat(DB.courseTeacherIds(to)));
+      const att = DB.planAttendance(pl);
+      const keep = att.filter(a => (a.role === 'siswa' ? enrolled.has(a.userId) : team.has(a.userId)));
+      const drop = att.filter(a => !keep.includes(a));
+      const marked = new Set(att.filter(a => a.role === 'siswa').map(a => a.userId));
+      return { plan: pl, to, keep, drop, unmarked: [...enrolled].filter(id => !marked.has(id)).length };
+    },
+    /**
+     * Pindahkan pertemuan ke kelas subtest lain beserta presensinya (lihat planMovePreview).
+     * patch: { teacherIds, topicId, materialPlanId } dari formulir.
+     * @returns {{plan, moved:number, dropped:number}|null}
+     */
+    movePlanCourse: (planId, toCourseId, patch) => {
+      const p = patch || {};
+      const pv = DB.planMovePreview(planId, toCourseId, p.teacherIds);
+      if (!pv || pv.to.id === pv.plan.courseId) return null;
+      const now = Date.now();
+      const gone = new Set(pv.keep.concat(pv.drop).map(a => a.id));
+      const fresh = pv.keep.map(a => Object.assign({}, a, { id: uid('att'), courseId: pv.to.id, planId: pv.plan.id, movedFrom: pv.plan.courseId, movedAt: now }));
+      if (gone.size) setAll(KEYS.attendance, getAll(KEYS.attendance).filter(a => !gone.has(a.id)).concat(fresh));
+      const plan = update(KEYS.classPlans, planId, normPlan(Object.assign({ updatedAt: now }, {
+        courseId: pv.to.id, teacherIds: p.teacherIds && p.teacherIds.length ? p.teacherIds : DB.planTeacherIds(pv.plan),
+        topicId: p.topicId === undefined ? (pv.plan.topicId || null) : p.topicId,
+        materialPlanId: p.materialPlanId === undefined ? (pv.plan.materialPlanId || null) : p.materialPlanId,
+        movedFrom: { courseId: pv.plan.courseId, at: now }
+      })));
+      DB.logActivity('plan.move', `Memindah pertemuan ${pv.plan.date} dari "${DB.courseTitle(findById(KEYS.courses, pv.plan.courseId))}" ke "${DB.courseTitle(pv.to)}" (${fresh.length} presensi ikut pindah)`, planId);
+      return { plan, moved: fresh.length, dropped: pv.drop.length };
+    },
+    /** Kembalikan pertemuan yang baru dihapus (hasil deleteClassPlan). */
+    reinstateClassPlan: (snap) => {
+      if (!snap || !snap.plan || findById(KEYS.classPlans, snap.plan.id)) return null;
+      const pl = add(KEYS.classPlans, normPlan(Object.assign({}, snap.plan, { updatedAt: Date.now() })));
+      (snap.attendance || []).forEach(a => DB.restoreAttendance(a));
+      return pl;
+    },
+    /** Presensi yang tercatat untuk satu pertemuan (catatan lama tanpa planId milik sesi pertama hari itu). */
+    planAttendance: (pl) => (pl ? DB.getSessionAttendance(pl.courseId, pl.date, pl.id) : []),
+    /** Batalkan sebuah pertemuan (tetap tercatat sebagai "Dibatalkan"; status sebelumnya disimpan untuk dipulihkan). */
+    cancelClassPlan: (id, reason) => {
+      const pl = findById(KEYS.classPlans, id);
+      if (!pl || pl.status === 'cancelled') return pl || null;
+      return update(KEYS.classPlans, id, {
+        status: 'cancelled', prevStatus: pl.status, cancelledAt: Date.now(),
+        cancelReason: String(reason || '').replace(/[<>]/g, '').trim().slice(0, 200), updatedAt: Date.now()
+      });
+    },
+    /** Pulihkan pertemuan yang dibatalkan ke status sebelumnya. */
+    restoreClassPlan: (id) => {
+      const pl = findById(KEYS.classPlans, id);
+      if (!pl || pl.status !== 'cancelled') return pl || null;
+      const status = pl.prevStatus && pl.prevStatus !== 'cancelled' ? pl.prevStatus : 'draft';
+      // `time` ikut dikirim agar jam selesai dihitung ulang (90 menit) untuk data lama.
+      return update(KEYS.classPlans, id, normPlan({ status, time: pl.time, prevStatus: null, cancelledAt: null, cancelReason: '', updatedAt: Date.now() }));
+    },
     /** Validasi tutor: tandai rencana sebagai FIX. */
     confirmClassPlan: (id) => update(KEYS.classPlans, id, {
       status: 'fixed', confirmedAt: Date.now(), updatedAt: Date.now()
@@ -1555,14 +1909,225 @@
       .filter(p => p.courseId === cid && p.date === ymd)
       .sort((a, b) => String(a.time || '').localeCompare(String(b.time || ''))),
 
+    /* ===== Rencana Materi (silabus mingguan per subtest) =====
+     * { id, subtest, courseId|null, week, title, topicId, subtopicId, teacherIds[], note, createdBy, createdAt, updatedAt }
+     *  - courseId null  → berlaku untuk SEMUA kelas subtest itu; minggu ke-n dihitung dari tanggal mulai tiap kelas.
+     *  - courseId terisi → khusus satu kelas; didahulukan dari baris umum pada minggu yang sama.
+     * Data lama (per kelas, tanpa `subtest`) tetap terbaca: subtest diambil dari kelasnya.
+     * Nama materi tersambung ke Materi & Sub Materi (lms_topics), sehingga menjadi pilihan "Materi"
+     * di jadwal kelas, whiteboard, materi, modul, tugas, dan rekaman — tanpa mengetik ulang. */
+    planSubtestOf: (m) => (m && (m.subtest || ((findById(KEYS.courses, m.courseId) || {}).subtest))) || '',
+    getMaterialPlans: () => getAll(KEYS.materialPlans)
+      .map(m => (m.subtest ? m : Object.assign({}, m, { subtest: DB.planSubtestOf(m) })))
+      .sort((a, b) => (subtestOrder(a.subtest) - subtestOrder(b.subtest)) || (Number(a.week) - Number(b.week))
+        || ((a.courseId ? 0 : 1) - (b.courseId ? 0 : 1)) || ((a.createdAt || 0) - (b.createdAt || 0))),
+    getMaterialPlan: (id) => { const m = findById(KEYS.materialPlans, id); return m && !m.subtest ? Object.assign({}, m, { subtest: DB.planSubtestOf(m) }) : m; },
+    /** Rencana yang berlaku untuk satu kelas: baris khusus kelas + baris umum subtestnya, urut minggu. */
+    materialPlansForCourse: (courseId) => {
+      const course = findById(KEYS.courses, courseId);
+      if (!course) return [];
+      return DB.getMaterialPlans().filter(m => m.courseId === course.id || (!m.courseId && course.subtest && m.subtest === course.subtest))
+        .sort((a, b) => (Number(a.week) - Number(b.week)) || ((a.courseId ? 0 : 1) - (b.courseId ? 0 : 1)) || ((a.createdAt || 0) - (b.createdAt || 0)));
+    },
+    /** Kelas aktif yang dicakup satu baris rencana. */
+    materialPlanCourses: (m) => {
+      if (!m) return [];
+      if (m.courseId) { const c = findById(KEYS.courses, m.courseId); return c ? [c] : []; }
+      const st = DB.planSubtestOf(m);
+      return getAll(KEYS.courses).filter(c => c.active !== false && c.subtest === st);
+    },
+    /** Apakah tutor mengampu subtest ini (subtest yang diajarkan atau kelas subtest yang diampu)? */
+    tutorTeachesSubtest: (user, subtest) => !!(user && subtest && (DB.userSubjects(findById(KEYS.users, user.id) || user).includes(subtest)
+      || DB.getCoursesByTeacher(user.id).some(c => c.subtest === subtest))),
+    /** Tutor aktif yang mengampu sebuah subtest. */
+    subtestTutors: (subtest) => getAll(KEYS.users).filter(u => u.role === 'guru' && (u.status || 'Aktif') === 'Aktif' && DB.tutorTeachesSubtest(u, subtest))
+      .sort((a, b) => String(a.name).localeCompare(String(b.name), 'id')),
+    canEditMaterialPlans: (user, course) => !!(user && course &&
+      (user.role === 'admin' || (user.role === 'guru' && DB.courseTeacherIds(course).includes(user.id)))),
+    /** Boleh menyunting baris rencana? Admin selalu; tutor: kelasnya (baris khusus) atau subtest yang diampunya (baris umum). */
+    canEditSyllabus: (user, subtest, courseId) => {
+      if (!user) return false;
+      if (user.role === 'admin') return true;
+      if (user.role !== 'guru') return false;
+      if (courseId) return DB.canEditMaterialPlans(user, findById(KEYS.courses, courseId));
+      return DB.tutorTeachesSubtest(user, subtest);
+    },
+    /**
+     * Simpan satu baris (baru bila tanpa id). Nama materi & sub materi didaftarkan ke Materi subtest bila belum ada.
+     * row: { id?, subtest, courseId?, week, title, subtopicName?, teacherIds[], note }
+     */
+    saveMaterialPlan: (row, actor) => {
+      const course = row.courseId ? findById(KEYS.courses, row.courseId) : null;
+      if (row.courseId && !course) throw new Error('Kelas rencana materi tidak ditemukan.');
+      const subtest = course ? String(course.subtest || row.subtest || '') : String(row.subtest || '');
+      if (!subtest || subtest.length > 120) throw new Error('Pilih subtest rencana materi.');
+      const prev = row.id ? findById(KEYS.materialPlans, row.id) : null;
+      if (!DB.canEditSyllabus(actor, subtest, course ? course.id : null)) throw new Error('Rencana materi ini hanya dapat diubah admin atau tutor yang mengampu subtest/kelasnya.');
+      if (prev && !DB.canEditSyllabus(actor, DB.planSubtestOf(prev), prev.courseId || null)) throw new Error('Anda tidak berhak mengubah rencana materi ini.');
+      const week = Math.round(Number(row.week));
+      if (!(week >= 1 && week <= 60)) throw new Error('Minggu ke- harus 1–60.');
+      const clean = (v, n) => String(v == null ? '' : v).replace(/[<>]/g, '').replace(/\s+/g, ' ').trim().slice(0, n);
+      const title = clean(row.title, 80);
+      if (title.length < 2) throw new Error('Nama materi minimal 2 huruf.');
+      const subName = clean(row.subtopicName, 80);
+      const allowed = new Set(course ? DB.courseTeacherIds(course) : getAll(KEYS.users).filter(u => u.role === 'guru').map(u => u.id));
+      const teacherIds = [...new Set((row.teacherIds || []).filter(id => allowed.has(id)))].slice(0, 6);
+      let ref = { topicId: null, subtopicId: null };
+      if (global.Topics) {
+        const t = row.topicId && Topics.get(row.topicId);
+        const s2 = row.subtopicId && Topics.get(row.subtopicId);
+        const sameTopic = t && !t.parentId && t.subtest === subtest && t.name.toLowerCase() === title.toLowerCase();
+        const sameSub = !subName ? true : (s2 && sameTopic && s2.parentId === t.id && s2.name.toLowerCase() === subName.toLowerCase());
+        ref = sameTopic && sameSub ? { topicId: t.id, subtopicId: subName ? s2.id : null } : Topics.resolveNames(subtest, title, subName, actor);
+      }
+      const rec = { subtest, courseId: course ? course.id : null, week, title, topicId: ref.topicId || null, subtopicId: ref.subtopicId || null,
+        subtopicName: subName, teacherIds, note: clean(row.note, 300), updatedAt: Date.now() };
+      if (prev) return update(KEYS.materialPlans, prev.id, rec);
+      // id lama dipakai lagi saat "Urungkan" hapus, agar tautan dari pertemuan tetap tersambung.
+      const id = /^[A-Za-z0-9_-]{1,80}$/.test(String(row.id || '')) ? row.id : uid('mpl');
+      return add(KEYS.materialPlans, Object.assign({ id, createdBy: row.createdBy || actor.id, createdAt: row.createdAt || Date.now() }, rec));
+    },
+    /** Label tampilan: "Aljabar › Persamaan kuadrat". */
+    materialPlanLabel: (m) => (m ? m.title + (m.subtopicName ? ' › ' + m.subtopicName : '') : ''),
+    /**
+     * Sambungkan rencana materi ke pertemuan minggu itu di setiap kelas yang dicakup: materi pertemuan
+     * yang masih kosong diisi, dan yang masih memakai nama lama ikut diganti. Kelas yang punya baris khusus
+     * pada minggu yang sama dilewati. Hanya pertemuan yang boleh diubah `actor`. Mengembalikan jumlah pertemuan.
+     */
+    linkMaterialPlanToSessions: (mp, actor, oldLabel) => {
+      if (!mp) return 0;
+      const label = DB.materialPlanLabel(mp);
+      let n = 0;
+      DB.materialPlanCourses(mp).forEach(course => {
+        if (!mp.courseId && DB.materialPlansForCourse(course.id).some(x => x.courseId === course.id && Number(x.week) === Number(mp.week))) return;
+        const range = DB.courseWeekRange(course, Number(mp.week));
+        if (!range) return;
+        DB.getClassPlansByCourse(course.id).forEach(pl => {
+          if (pl.status === 'cancelled' || !DB.canManagePlan(actor, pl)) return;
+          const topic = String(pl.topic || '').trim();
+          const inWeek = pl.date >= range.from && pl.date <= range.to;
+          const renamed = pl.materialPlanId === mp.id && oldLabel && topic === oldLabel && topic !== label;
+          if (!(inWeek && !topic) && !renamed) return;
+          update(KEYS.classPlans, pl.id, { topic: label, topicId: mp.topicId || null, materialPlanId: mp.id, updatedAt: Date.now() });
+          n++;
+        });
+      });
+      return n;
+    },
+    deleteMaterialPlan: (id, actor) => {
+      const rec = findById(KEYS.materialPlans, id);
+      if (!rec) return;
+      if (!DB.canEditSyllabus(actor, DB.planSubtestOf(rec), rec.courseId || null)) throw new Error('Anda tidak berhak menghapus rencana materi ini.');
+      remove(KEYS.materialPlans, id);
+    },
+    /**
+     * Pelaksanaan satu baris rencana di tiap kelas yang dicakup: 'done' (pertemuan selesai),
+     * 'planned' (sudah dijadwalkan), atau 'none'. Pertemuan cocok bila tertaut ke baris ini atau
+     * materinya sama dengan nama materinya.
+     */
+    materialPlanProgress: (mp) => {
+      const label = DB.materialPlanLabel(mp).toLowerCase();
+      const title = String(mp.title || '').toLowerCase();
+      const now = DB.nowParts();
+      return DB.materialPlanCourses(mp).map(course => {
+        const hits = DB.getClassPlansByCourse(course.id).filter(p => p.status !== 'cancelled' && (p.materialPlanId === mp.id
+          || [label, title].includes(String(p.topic || '').trim().toLowerCase())));
+        const done = hits.filter(p => DB.planPhase(p, now) === 'ended');
+        return { course, state: done.length ? 'done' : (hits.length ? 'planned' : 'none'), sessions: hits, range: DB.courseWeekRange(course, Number(mp.week)) };
+      });
+    },
+    /** Tanggal awal hitungan minggu kelas: tanggal mulai jadwal rutin, atau pertemuan pertama. */
+    courseStartYmd: (course) => {
+      if (!course) return '';
+      const sc = course.schedule || {};
+      if (/^\d{4}-\d{2}-\d{2}$/.test(sc.startDate || '')) return sc.startDate;
+      const first = DB.getClassPlansByCourse(course.id).map(p => p.date).filter(Boolean).sort()[0];
+      return first || ymdOf(course.createdAt || Date.now());
+    },
+    /** Minggu ke- sebuah tanggal (1 = minggu pertama kelas), atau 0 bila sebelum kelas mulai. */
+    courseWeekOf: (course, ymd) => {
+      const start = DB.courseStartYmd(course);
+      if (!start || !ymd) return 0;
+      const d = Math.round((new Date(ymd + 'T00:00:00') - new Date(start + 'T00:00:00')) / 86400000);
+      return d < 0 ? 0 : Math.floor(d / 7) + 1;
+    },
+    /** Rentang tanggal minggu ke-n: { from, to } (YYYY-MM-DD). */
+    courseWeekRange: (course, week) => {
+      const start = DB.courseStartYmd(course);
+      if (!start || !(week >= 1)) return null;
+      const base = new Date(start + 'T00:00:00').getTime() + (week - 1) * 7 * 86400000;
+      return { from: ymdOf(base), to: ymdOf(base + 6 * 86400000) };
+    },
+    /** Rencana materi untuk minggu tanggal tersebut (baris khusus kelas didahulukan; null bila belum diisi). */
+    materialPlanForDate: (courseId, ymd) => {
+      const course = findById(KEYS.courses, courseId);
+      const w = DB.courseWeekOf(course, ymd);
+      return w ? (DB.materialPlansForCourse(courseId).find(m => Number(m.week) === w) || null) : null;
+    },
+    /**
+     * Pilihan "Materi" sebuah kelas: rencana materi (urut minggu) lalu Materi & Sub Materi subtestnya.
+     * Item: { name, sub, label, week, planId, topicId, subtopicId, tutors, current, kind: 'plan'|'topic'|'sub' }
+     */
+    materialChoices: (courseId) => {
+      const course = findById(KEYS.courses, courseId);
+      const out = [];
+      const seen = new Set();
+      const push = (item) => {
+        const key = item.label.toLowerCase();
+        if (!item.label || seen.has(key)) return;
+        seen.add(key);
+        out.push(item);
+      };
+      const week = course ? DB.courseWeekOf(course, DB.nowParts().ymd) : 0;
+      DB.materialPlansForCourse(courseId).forEach(m => push({
+        kind: 'plan', name: m.title, sub: m.subtopicName || '', label: DB.materialPlanLabel(m), week: Number(m.week), planId: m.id,
+        topicId: m.topicId || null, subtopicId: m.subtopicId || null, current: Number(m.week) === week,
+        tutors: (m.teacherIds || []).map(id => (findById(KEYS.users, id) || {}).name).filter(Boolean)
+      }));
+      if (global.Topics && course && course.subtest) {
+        Topics.topicsOf(course.subtest).forEach(t => {
+          push({ kind: 'topic', name: t.name, sub: '', label: t.name, topicId: t.id, subtopicId: null });
+          Topics.subsOf(t.id).forEach(s2 => push({ kind: 'sub', name: t.name, sub: s2.name, label: t.name + ' › ' + s2.name, topicId: t.id, subtopicId: s2.id }));
+        });
+      }
+      return out;
+    },
+
     /* ===== Anti-bentrok jadwal =====
      * Dua sesi BENTROK bila tanggalnya sama, jamnya beririsan, dan:
      *  - berada di kelas subtest yang sama, atau
      *  - kelas subtestnya berbagi kelas utama (siswa yang sama harus hadir), atau
      *  - diajar tutor yang sama.
-     * Sesi yang dibatalkan tidak dihitung. Jam selesai kosong → durasi jadwal
-     * rutin kelas, atau 90 menit. */
-    PLAN_DEFAULT_MINUTES: 90,
+     * Sesi yang dibatalkan tidak dihitung. Setiap pertemuan berdurasi tetap
+     * 90 menit (PLAN_MINUTES); jam selesai dihitung dari jam mulai. */
+    PLAN_MINUTES,
+    /** "19:20" → "20:50" (jam mulai + 90 menit). */
+    planEndFor: (time) => {
+      const a = DB.timeToMinutes(time);
+      return a == null ? '' : DB.minutesToTime(Math.min(24 * 60 - 1, a + PLAN_MINUTES));
+    },
+    /** Tanggal & menit "sekarang" menurut zona waktu tampilan (sama dengan jam di topbar). */
+    nowParts: () => {
+      const d = global.UI && UI.nowInTz ? UI.nowInTz() : new Date();
+      const p = (n) => String(n).padStart(2, '0');
+      return { ymd: `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`, minutes: d.getHours() * 60 + d.getMinutes() };
+    },
+    /**
+     * Fase sebuah pertemuan: 'ended' (jam selesai sudah lewat), 'live' (sedang
+     * berlangsung), 'today' (hari ini, belum mulai), atau 'upcoming'.
+     */
+    planPhase: (plan, ref) => {
+      const now = ref || DB.nowParts();
+      if (!plan || !plan.date) return 'upcoming';
+      if (plan.date < now.ymd) return 'ended';
+      if (plan.date > now.ymd) return 'upcoming';
+      const w = DB.planWindow(plan);
+      if (!w) return 'today';
+      if (now.minutes >= w.end) return 'ended';
+      if (now.minutes >= w.start) return 'live';
+      return 'today';
+    },
+    planEnded: (plan, ref) => DB.planPhase(plan, ref) === 'ended',
     timeToMinutes: (t) => {
       const m = /^\s*(\d{1,2})[:.](\d{2})/.exec(String(t || ''));
       if (!m) return null;
@@ -1580,13 +2145,7 @@
       const start = DB.timeToMinutes(plan.time);
       if (start == null) return null;
       let end = DB.timeToMinutes(plan.endTime);
-      if (end == null || end <= start) {
-        const c = findById(KEYS.courses, plan.courseId);
-        const sc = (c && c.schedule) || {};
-        const a = DB.timeToMinutes(sc.time), b = DB.timeToMinutes(sc.endTime);
-        const dur = a != null && b != null && b > a ? b - a : DB.PLAN_DEFAULT_MINUTES;
-        end = Math.min(24 * 60, start + dur);
-      }
+      if (end == null || end <= start) end = Math.min(24 * 60, start + PLAN_MINUTES);
       return { start, end };
     },
     /** Pesan galat untuk jam yang tidak valid, atau null. */
@@ -1595,7 +2154,8 @@
       const a = DB.timeToMinutes(plan.time), b = DB.timeToMinutes(plan.endTime);
       if (a == null) return 'Jam mulai wajib diisi.';
       if (b == null) return 'Jam selesai wajib diisi.';
-      if (b <= a) return 'Jam selesai harus setelah jam mulai.';
+      if (a + PLAN_MINUTES > 24 * 60 - 1) return 'Jam mulai terlalu malam: pertemuan 90 menit harus selesai sebelum 23.59.';
+      if (b - a !== PLAN_MINUTES) return `Setiap pertemuan berdurasi ${PLAN_MINUTES} menit.`;
       return null;
     },
     /** Kelas utama yang sama-sama diikuti dua kelas subtest. */
@@ -1626,8 +2186,10 @@
         const shared = DB.sharedMainClasses(cCourse, pCourse);
         if (p.courseId === cand.courseId) reasons.push('kelas-sama');
         else if (shared.length) reasons.push('kelas-utama');
-        if (cand.teacherId && p.teacherId && cand.teacherId === p.teacherId) reasons.push('tutor');
-        if (reasons.length) out.push({ plan: p, course: pCourse, reasons, mainClasses: shared });
+        const candT = new Set(DB.planTeacherIds(cand));
+        const tutors = DB.planTeacherIds(p).filter(id => candT.has(id));
+        if (tutors.length) reasons.push('tutor');
+        if (reasons.length) out.push({ plan: p, course: pCourse, reasons, mainClasses: shared, tutors });
       });
       return out;
     },
@@ -1635,8 +2197,8 @@
     describePlanConflict: (c) => {
       const p = c.plan;
       const name = c.course ? DB.courseTitle(c.course) : 'kelas lain';
-      const t = DB.getUser(p.teacherId);
-      const why = c.reasons.map(r => r === 'tutor' ? `tutor sama (${t ? t.name : '-'})`
+      const names = (c.tutors || DB.planTeacherIds(p)).map(id => (DB.getUser(id) || {}).name).filter(Boolean).join(', ');
+      const why = c.reasons.map(r => r === 'tutor' ? `tutor sama (${names || '-'})`
         : r === 'kelas-utama' ? `kelas utama sama (${c.mainClasses.join(', ')})` : 'kelas yang sama').join(' & ');
       return `${name} ${p.time || ''}${p.endTime ? '–' + p.endTime : ''} — ${why}`;
     },
@@ -1665,16 +2227,14 @@
       const sc = (draft && draft.schedule) || {};
       const a = DB.timeToMinutes(sc.time);
       if (a == null || !(sc.days || []).length) return [];
-      let b = DB.timeToMinutes(sc.endTime);
-      if (b == null || b <= a) b = a + DB.PLAN_DEFAULT_MINUTES;
+      const b = a + PLAN_MINUTES;
       const tutors = new Set(DB.courseTeacherIds(draft));
       return getAll(KEYS.courses).filter(c => c.id !== ignoreId && c.active !== false).map(c => {
         const s2 = c.schedule || {};
         const days = (s2.days || []).filter(d => (sc.days || []).includes(d));
         const x = DB.timeToMinutes(s2.time);
         if (!days.length || x == null) return null;
-        let y = DB.timeToMinutes(s2.endTime);
-        if (y == null || y <= x) y = x + DB.PLAN_DEFAULT_MINUTES;
+        const y = x + PLAN_MINUTES;
         if (!(a < y && x < b)) return null;
         const shared = DB.sharedMainClasses(draft, c);
         const sameTutor = DB.courseTeacherIds(c).filter(id => tutors.has(id));
@@ -1684,20 +2244,29 @@
     },
 
     /**
-     * Tutor yang bertugas mengajar kelas ini pada tanggal tertentu.
-     * Satu pertemuan hanya diajar satu tutor, jadi rencana kelas (War Jadwal)
-     * adalah sumber kebenarannya. Bila belum ada rencana, jatuh ke tutor
-     * pertama kelas agar presensi tetap bisa diambil.
+     * Tutor pertemuan sebuah kelas pada satu tanggal (opsional satu sesi tertentu).
+     * Rencana kelas (War Jadwal) adalah sumber kebenarannya; tanpa rencana,
+     * `scheduled:false` dan `users` kosong — pemanggil menentukan sendiri.
+     * @returns {{plan, plans, users, scheduled}}
      */
-    sessionTeacher: (course, ymd) => {
-      if (!course) return null;
-      const plan = DB.getPlanForCourseDate(course.id, ymd);
-      if (plan && plan.teacherId) {
-        const u = findById(KEYS.users, plan.teacherId);
-        if (u) return { user: u, plan, scheduled: true };
-      }
-      const first = DB.courseTeachers(course)[0] || null;
-      return first ? { user: first, plan: plan || null, scheduled: false } : null;
+    sessionTutors: (course, ymd, planId) => {
+      if (!course) return { plan: null, plans: [], users: [], scheduled: false };
+      const plans = DB.getPlansForCourseDate(course.id, ymd).filter(p => p.status !== 'cancelled');
+      const plan = (planId && plans.find(p => p.id === planId)) || plans[0] || null;
+      const users = plan ? DB.planTeachers(plan) : [];
+      return { plan, plans, users, scheduled: !!plan && users.length > 0 };
+    },
+    /**
+     * Bolehkah pengguna mengisi/mengubah presensi pertemuan ini? Admin selalu;
+     * tutor hanya bila ia tutor pertemuan itu (atau tutor kelas bila belum ada rencana).
+     */
+    canTakeAttendance: (user, course, ymd, planId) => {
+      if (!user || !course) return false;
+      if (user.role === 'admin') return true;
+      if (user.role !== 'guru') return false;
+      const ses = DB.sessionTutors(course, ymd, planId);
+      if (ses.plan) return DB.planTeacherIds(ses.plan).includes(user.id);
+      return DB.courseTeacherIds(course).includes(user.id);
     },
 
     /** Bolehkah pengguna memvalidasi / mengubah rencana kelas ini? */
@@ -1705,33 +2274,108 @@
       if (!user || !plan) return false;
       if (user.role === 'admin') return true;
       if (user.role !== 'guru') return false;
-      return plan.teacherId === user.id;
+      return DB.planTeacherIds(plan).includes(user.id);
     },
     /** Selisih hari dari hari ini ke tanggal rencana (negatif = sudah lewat). */
     planDaysAhead: (ymd) => {
       if (!ymd) return 0;
-      const today = new Date(DB.ymdOf(Date.now()) + 'T00:00:00');
+      const today = new Date(DB.nowParts().ymd + 'T00:00:00');
       const target = new Date(ymd + 'T00:00:00');
       return Math.round((target - today) / 86400000);
     },
 
     /* ===== Kata motivasi ===== */
+    /* Kata motivasi efektif = kalimat bawaan (js/motivations-data.js) + tambahan admin (lms_motivations).
+     * Menyunting/menonaktifkan bawaan menyimpan catatan ber-id sama. Satu kalimat per hari per peran,
+     * berurutan; setelah semua tampil, putaran diulang dari awal. */
     getMotivations: (role) => {
-      const all = getAll(KEYS.motivations);
-      return role ? all.filter(m => m.role === role) : all;
+      const recs = getAll(KEYS.motivations);
+      const byId = new Map(recs.map(m => [m.id, m]));
+      const keyOf = (m) => m.role + '|' + String(m.text || '').toLowerCase().replace(/\s+/g, ' ').trim();
+      const recKeys = new Set(recs.map(keyOf));
+      const pack = (global.MotivationsData && MotivationsData.list) || [];
+      const out = [];
+      pack.forEach((b, i) => {
+        const own = byId.get(b.id);
+        if (own) { out.push(Object.assign({}, b, own, { builtin: true, _order: i })); return; }
+        if (recKeys.has(keyOf(b))) return;
+        out.push(Object.assign({ active: true, createdAt: 0, _order: i }, b));
+      });
+      const packIds = new Set(pack.map(b => b.id));
+      recs.filter(m => !packIds.has(m.id)).forEach(m => out.push(Object.assign({ builtin: false, _order: 100000 + (Number(m.createdAt) || 0) / 1e13 }, m)));
+      return role ? out.filter(m => m.role === role) : out;
     },
-    getActiveMotivation: (role) => {
-      const list = getAll(KEYS.motivations).filter(m => m.role === role && m.active !== false);
-      if (!list.length) return null;
-      // Pilih stabil per hari agar tidak berubah setiap render
-      const seed = Number(DB.ymdOf(Date.now()).replace(/-/g, ''));
-      return list[seed % list.length];
+    /** { motivation, pos, total, round } — kalimat hari ini untuk satu peran. */
+    motivationCycle: (role, ymd) => {
+      const pool = DB.getMotivations(role).filter(m => m.active !== false).sort((a, b) => (a._order - b._order) || String(a.id).localeCompare(String(b.id)));
+      if (!pool.length) return null;
+      const day = ymd || DB.ymdOf(Date.now());
+      const d = Math.floor(Date.parse(day + 'T00:00:00Z') / 86400000) - 19723;
+      const pos = ((d % pool.length) + pool.length) % pool.length;
+      return { motivation: pool[pos], pos, total: pool.length, round: Math.floor(d / pool.length) + 1 };
     },
+    getActiveMotivation: (role) => { const c = DB.motivationCycle(role); return c ? c.motivation : null; },
     addMotivation: (m) => add(KEYS.motivations, Object.assign({ active: true, createdAt: Date.now() }, m)),
-    updateMotivation: (id, p) => update(KEYS.motivations, id, p),
-    deleteMotivation: (id) => remove(KEYS.motivations, id),
+    /** Tambah banyak kalimat (impor). Kalimat yang sama pada peran yang sama dilewati. */
+    addMotivationsBulk: (rows) => {
+      const keyOf = (m) => m.role + '|' + String(m.text || '').toLowerCase().replace(/\s+/g, ' ').trim();
+      const have = new Set(DB.getMotivations().map(keyOf));
+      const list = getAll(KEYS.motivations);
+      const now = Date.now();
+      let n = 0;
+      (rows || []).forEach((r, k) => {
+        const m = { role: String(r.role || ''), text: String(r.text || '').trim().slice(0, 240), author: String(r.author || '').trim().slice(0, 80) || 'Tim Rubela', active: true };
+        if (!['siswa', 'guru', 'orangtua'].includes(m.role) || m.text.length < 5 || have.has(keyOf(m))) return;
+        have.add(keyOf(m));
+        list.push(Object.assign({ id: uid('mo'), createdAt: now + k }, m));
+        n++;
+      });
+      if (n) { save(KEYS.motivations, list); DB.logActivity('motivation.bulk', `Mengimpor ${n} kata motivasi`, null); }
+      return n;
+    },
+    updateMotivation: (id, p) => {
+      const pack = (global.MotivationsData && MotivationsData.list) || [];
+      const b = pack.find(x => x.id === id);
+      if (b && !getAll(KEYS.motivations).some(m => m.id === id)) {
+        const rec = Object.assign({ id, role: b.role, text: b.text, author: b.author, active: true, builtin: true, createdAt: Date.now() }, p);
+        save(KEYS.motivations, getAll(KEYS.motivations).concat([rec]));
+        return rec;
+      }
+      return update(KEYS.motivations, id, p);
+    },
+    deleteMotivation: (id) => {
+      const pack = (global.MotivationsData && MotivationsData.list) || [];
+      if (pack.some(b => b.id === id)) return DB.updateMotivation(id, { active: false });     // bawaan: dinonaktifkan
+      return remove(KEYS.motivations, id);
+    },
 
-    /* ===== Soal verifikasi login ===== */
+    /* ===== Soal verifikasi login =====
+     * loginQuizPool: soal dari sumber pilihan admin (aturan sama dengan server, js/question-core.js).
+     * Mode server memakai api/_lib/handlers.js → loginQuestionPool; fungsi ini untuk mode lokal & statistik. */
+    loginQuizConfig: () => {
+      const st = DB.getSettings();
+      const all = (global.QCore && QCore.LOGIN_SOURCES) || ['security'];
+      const src = Array.isArray(st.loginQuizSources) ? st.loginQuizSources.filter(x => all.includes(x)) : all.slice();
+      const lv = Array.isArray(st.loginQuizLevels) ? st.loginQuizLevels.filter(x => ['mudah', 'sedang', 'sulit'].includes(x)) : ['mudah', 'sedang'];
+      return { sources: src.length ? src : ['security'], levels: lv.length ? lv : ['mudah', 'sedang'] };
+    },
+    loginQuizPool: (opts) => {
+      if (!global.QCore) return [];
+      const cfg = Object.assign(DB.loginQuizConfig(), opts || {});
+      const out = [];
+      const take = (ref, src, q) => {
+        const f = QCore.loginForm(q);
+        if (!f || (src !== 'security' && !cfg.levels.includes(f.difficulty))) return;
+        out.push(Object.assign({ ref, src }, f));
+      };
+      if (cfg.sources.includes('security')) getAll(KEYS.securityQuestions).forEach(q => take('s:' + q.id, 'security', q));
+      if (cfg.sources.includes('bank')) getAll(KEYS.questions).forEach(q => take('b:' + q.id, 'bank', q));
+      if (cfg.sources.includes('game')) load('lms_game_questions', []).forEach(q => take('g:' + q.id, 'game', q));
+      if (cfg.sources.includes('hub')) load('lms_hub_courses', []).filter(QCore.hubFree).forEach(c => QCore.hubQuestions(c).forEach(x => take(x.ref, 'hub', x.q)));
+      if (cfg.sources.includes('group')) { const now = Date.now(); load('lms_group_posts', []).filter(p => !p.deleted && QCore.groupQuizClosed(p, now)).forEach(p => QCore.groupQuestions(p).forEach(x => take(x.ref, 'group', x.q))); }
+      return out;
+    },
+    /* ===== Soal verifikasi login (bank khusus) ===== */
     getSecurityQuestions: () => getAll(KEYS.securityQuestions),
     getActiveSecurityQuestions: () => getAll(KEYS.securityQuestions).filter(q => q.active !== false),
     addSecurityQuestion: (q) => add(KEYS.securityQuestions, Object.assign({
@@ -1749,18 +2393,199 @@
     /* ===== Users ===== */
     getUsers: () => getAll(KEYS.users),
     getUser: (id) => findById(KEYS.users, id),
+    /**
+     * Penempatan kelas: mentee aktif tanpa kelas subtest aktif, dan tutor aktif
+     * yang belum mengampu kelas aktif. Dipakai daftar akun, Ruang Perhatian, dan ringkasan admin.
+     * @returns {Map<string, number>} id pengguna → jumlah kelas aktif
+     */
+    classCountByUser: () => {
+      const active = new Map(getAll(KEYS.courses).filter(c => c.active !== false).map(c => [c.id, c]));
+      const out = new Map();
+      getAll(KEYS.enrollments).forEach(e => { if (active.has(e.courseId)) out.set(e.studentId, (out.get(e.studentId) || 0) + 1); });
+      active.forEach(c => DB.courseTeacherIds(c).forEach(id => out.set(id, (out.get(id) || 0) + 1)));
+      return out;
+    },
+    unplacedUsers: (role) => {
+      const counts = DB.classCountByUser();
+      return getAll(KEYS.users).filter(u => u.role === role && (u.status || 'Aktif') === 'Aktif' && !counts.get(u.id));
+    },
+    /* ===== Subtest tambahan (Bank Soal → Kelola Subtest; hanya admin) =====
+     * { id, code, name, short, group, icon, defaultMinutes, variantOf (kode subtest bawaan) | null,
+     *   order, active, createdBy, createdAt, updatedAt }. Soal, materi, kelas & tryout merujuk ke `name`,
+     * jadi nama dikunci setelah dipakai; subtest yang dipakai diarsipkan (active:false), bukan dihapus. */
+    getSubtestRecords: () => getAll(SUBTEST_KEY).slice().sort((a, b) => (Number(a.order) || 0) - (Number(b.order) || 0)),
+    /** Kode keluarga subtest: varian → kode induknya (mis. LBI Saintek → LBIND). */
+    subtestFamily: (name) => { const st = subtestByName(name); return st ? (st.variantOf || st.code) : String(name || ''); },
+    /** Anggota satu keluarga yang aktif: induk + variannya, urut UTBK. */
+    subtestFamilyMembers: (code) => DB.SUBTESTS.filter(s => s.code === code || s.variantOf === code),
+    /** Berapa banyak data yang memakai sebuah nama subtest. */
+    subtestUsage: (name) => {
+      const n = String(name || '');
+      const count = (key, fn) => getAll(key).filter(fn).length;
+      const out = {
+        questions: count(KEYS.questions, q => q.subject === n),
+        topics: count('lms_topics', t => t.subtest === n),
+        courses: count(KEYS.courses, c => c.subtest === n),
+        passages: count('lms_passages', x => x.subject === n),
+        cbts: count(KEYS.cbts, c => Array.isArray(c.sections) && c.sections.some(x => x && x.subtest === n)),
+        tutors: count(KEYS.users, u => u.role === 'guru' && DB.userSubjects(u).includes(n)),
+        games: count('lms_game_questions', q => q.subject === n),
+        plans: count(KEYS.materialPlans, m => m.subtest === n)
+      };
+      out.total = Object.values(out).reduce((a, b) => a + b, 0);
+      return out;
+    },
+    saveSubtest: (input, actor) => {
+      if (!actor || actor.role !== 'admin') throw new Error('Hanya admin yang dapat mengelola subtest.');
+      const list = getAll(SUBTEST_KEY);
+      const prev = input.id ? list.find(x => x.id === input.id) : null;
+      const name = String(input.name || '').replace(/[<>]/g, '').replace(/\s+/g, ' ').trim();
+      const code = String(input.code || '').trim().toUpperCase();
+      if (name.length < 3 || name.length > 120) throw new Error('Nama subtest 3–120 karakter.');
+      if (!SUBTEST_CODE.test(code)) throw new Error('Kode subtest 2–10 huruf kapital/angka, diawali huruf (mis. LBIS).');
+      const clash = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
+      if (BASE_SUBTESTS.some(b => clash(b.name, name) || clash(b.code, code) || clash(b.short, name))) throw new Error('Nama atau kode ini sudah dipakai subtest bawaan.');
+      if (list.some(x => x.id !== (prev && prev.id) && (clash(x.name, name) || clash(x.code, code)))) throw new Error('Nama atau kode ini sudah dipakai subtest lain.');
+      if (prev && prev.name !== name && DB.subtestUsage(prev.name).total) throw new Error(`Nama "${prev.name}" sudah dipakai soal/materi/kelas, jadi tidak dapat diganti. Ubah singkatan atau ikonnya saja.`);
+      if (prev && prev.code !== code && DB.subtestUsage(prev.name).total) throw new Error('Kode subtest yang sudah dipakai tidak dapat diganti.');
+      const variantOf = input.variantOf && BASE_SUBTESTS.some(b => b.code === input.variantOf) ? input.variantOf : null;
+      const base = variantOf ? BASE_SUBTESTS.find(b => b.code === variantOf) : null;
+      const minutes = Math.round(Number(input.defaultMinutes));
+      if (!(minutes >= 1 && minutes <= 240)) throw new Error('Durasi bawaan 1–240 menit.');
+      const short = String(input.short || '').replace(/[<>]/g, '').trim().slice(0, 24);
+      if (short.length < 2) throw new Error('Singkatan minimal 2 karakter (tampil di kartu & tab).');
+      const rec = {
+        id: prev ? prev.id : uid('sbt'), code, name, short, variantOf,
+        group: String(input.group || (base ? base.group : 'Lainnya')).replace(/[<>]/g, '').trim().slice(0, 30) || 'Lainnya',
+        icon: Array.from(String(input.icon || (base ? base.icon : '📘')).trim()).slice(0, 4).join('') || '📘',
+        defaultMinutes: minutes, active: input.active !== false,
+        order: prev ? (Number(prev.order) || 0) : list.reduce((m, x) => Math.max(m, Number(x.order) || 0), 0) + 1,
+        createdBy: prev ? prev.createdBy : actor.id, createdAt: prev ? prev.createdAt : Date.now(), updatedAt: Date.now()
+      };
+      setAll(SUBTEST_KEY, prev ? list.map(x => (x.id === prev.id ? rec : x)) : list.concat([rec]));
+      DB.logActivity('subtest.save', `${prev ? 'Memperbarui' : 'Menambah'} subtest "${name}"`, rec.id);
+      return rec;
+    },
+    deleteSubtest: (id, actor) => {
+      if (!actor || actor.role !== 'admin') throw new Error('Hanya admin yang dapat mengelola subtest.');
+      const rec = getAll(SUBTEST_KEY).find(x => x.id === id);
+      if (!rec) return;
+      const used = DB.subtestUsage(rec.name);
+      if (used.total) throw new Error('Subtest ini masih dipakai. Arsipkan saja agar tidak muncul di pilihan baru.');
+      remove(SUBTEST_KEY, id);
+      DB.logActivity('subtest.delete', `Menghapus subtest "${rec.name}"`, id);
+    },
+    /** Subtest yang diampu tutor (data lama: satu `subject`; data baru: `subjects`). */
+    userSubjects: (u) => {
+      if (!u) return [];
+      const list = Array.isArray(u.subjects) && u.subjects.length ? u.subjects : (u.subject ? String(u.subject).split(/\s*[,;]\s*/) : []);
+      return [...new Set(list.map(x => String(x || '').trim()).filter(Boolean))];
+    },
+    /** Label ringkas: "PK, PU" (nama manual ditampilkan apa adanya). */
+    userSubjectsLabel: (u, sep) => DB.userSubjects(u).map(n => { const st = subtestByName(n); return st ? st.short : n; }).join(sep || ', '),
+    /** Nama subtest dari teks bebas (kode/singkatan/nama) → nama resmi atau teks aslinya. */
+    resolveSubjectNames: (raw) => [...new Set(String(raw || '').split(/\s*[,;|]\s*/).map(x => x.trim()).filter(Boolean).map(v => {
+      const hit = DB.SUBTESTS.find(st => [st.name, st.short, st.code].some(n => n.toLowerCase() === v.toLowerCase()));
+      return hit ? hit.name : v.slice(0, 80);
+    }))],
     findUserByUsername: (u) => getAll(KEYS.users).find(x => x.username.toLowerCase() === String(u).toLowerCase()) || null,
     addUser: (u) => {
-      const rec = add(KEYS.users, u);
+      const expelled = u && u.role === 'siswa' && u.status === 'Dikeluarkan';
+      const rec = add(KEYS.users, expelled ? Object.assign({}, u, { kelas: '' }) : u);
       DB.logActivity('user.add', `Menambah akun ${u.role || ''} "${u.name || u.username}"`, u.id);
+      // Mentee baru dengan kelas utama langsung masuk ke semua kelas subtest kelas utama itu.
+      if (rec.role === 'siswa' && rec.kelas && !expelled) DB.syncStudentMainClass(rec.id, '');
       return rec;
     },
     updateUser: (id, p) => {
-      const rec = update(KEYS.users, id, p);
+      const touchesStatus = p && Object.prototype.hasOwnProperty.call(p, 'status');
+      const prev = p && (Object.prototype.hasOwnProperty.call(p, 'kelas') || touchesStatus) ? findById(KEYS.users, id) : null;
+      const wasOut = !!prev && (prev.status || 'Aktif') === 'Dikeluarkan';
+      const nowOut = touchesStatus ? p.status === 'Dikeluarkan' : wasOut;
+      // Mentee yang dikeluarkan tidak boleh mendapat kelas utama lagi lewat form yang sama.
+      const patch = prev && prev.role === 'siswa' && nowOut ? Object.assign({}, p, { kelas: '' }) : p;
+      const rec = update(KEYS.users, id, patch);
+      if (prev && prev.role === 'siswa') {
+        if (nowOut && !wasOut) DB.expelStudent(id, prev);
+        else if (!nowOut && wasOut) DB.reinstateStudent(id);
+        // Kelas utama disimpan → samakan pendaftaran kelas subtest (juga memperbaiki yang belum terdaftar).
+        else if (!nowOut && Object.prototype.hasOwnProperty.call(p, 'kelas')) DB.syncStudentMainClass(id, prev.kelas || '');
+      }
       // Pembaruan profil kecil (mis. lastSeen) tidak perlu dicatat.
       const keys = Object.keys(p || {}).filter(k => !['lastSeen', 'lastLogin'].includes(k));
       if (rec && keys.length) DB.logActivity('user.update', `Memperbarui akun "${rec.name}" (${keys.join(', ')})`, id);
       return rec;
+    },
+    /**
+     * Mentee dikeluarkan: lepas dari SEMUA kelas utama & kelas subtest (termasuk pendaftaran
+     * perorangan), keluarkan dari Grup Belajar, dan putuskan tautan orang tua. Data dan akses
+     * kelasnya hilang. Rekam jejak lama (nilai, presensi, pembayaran) tetap tersimpan untuk
+     * laporan admin. Cuplikan `exit` disimpan agar admin bisa memulihkan bila salah keluarkan.
+     * @returns {{courses:number, groups:number, parents:number}}
+     */
+    expelStudent: (id, prevRec) => {
+      const st = findById(KEYS.users, id);
+      if (!st || st.role !== 'siswa') return { courses: 0, groups: 0, parents: 0 };
+      const enr = getAll(KEYS.enrollments).filter(e => e.studentId === id);
+      if (enr.length) setAll(KEYS.enrollments, getAll(KEYS.enrollments).filter(e => e.studentId !== id));
+      const groups = load('lms_groups', []);
+      const inGroups = groups.filter(g => (g.memberIds || []).includes(id));
+      if (inGroups.length) save('lms_groups', groups.map(g => ((g.memberIds || []).includes(id) ? Object.assign({}, g, { memberIds: g.memberIds.filter(x => x !== id) }) : g)));
+      const parents = getAll(KEYS.users).filter(u => u.role === 'orangtua' && (u.childIds || []).includes(id));
+      parents.forEach(pa => update(KEYS.users, pa.id, { childIds: (pa.childIds || []).filter(x => x !== id) }));
+      const was = prevRec || st;
+      const old = st.exit || {};       // dikeluarkan ulang (mis. dirapikan lagi): cuplikan lama digabung
+      const uniq = (list, keyOf) => { const seen = new Set(); return list.filter(x => { const k = keyOf(x); if (seen.has(k)) return false; seen.add(k); return true; }); };
+      update(KEYS.users, id, {
+        kelas: '',
+        exit: {
+          at: old.at || Date.now(), kelas: was.kelas || old.kelas || '',
+          enrollments: uniq((old.enrollments || []).concat(enr.map(e => ({ courseId: e.courseId, via: e.via || 'manual' }))), e => e.courseId),
+          groupIds: [...new Set((old.groupIds || []).concat(inGroups.map(g => g.id)))],
+          parentIds: [...new Set((old.parentIds || []).concat(parents.map(pa => pa.id)))]
+        }
+      });
+      DB.logActivity('user.expel', `Mengeluarkan mentee "${st.name}" dari ${enr.length} kelas subtest, ${inGroups.length} grup, ${parents.length} tautan orang tua`, id);
+      return { courses: enr.length, groups: inGroups.length, parents: parents.length };
+    },
+    /** Rapikan mentee yang dikeluarkan sebelum fitur ini ada (masih punya kelas/grup/orang tua). Admin, sekali per boot. */
+    sweepExpelledStudents: () => {
+      const enrolled = new Set(getAll(KEYS.enrollments).map(e => e.studentId));
+      const grouped = new Set(load('lms_groups', []).flatMap(g => g.memberIds || []));
+      const linked = new Set(getAll(KEYS.users).filter(u => u.role === 'orangtua').flatMap(u => u.childIds || []));
+      const left = getAll(KEYS.users).filter(u => u.role === 'siswa' && u.status === 'Dikeluarkan'
+        && (u.kelas || enrolled.has(u.id) || grouped.has(u.id) || linked.has(u.id)));
+      left.forEach(u => DB.expelStudent(u.id, u));
+      return left.length;
+    },
+    /** Mentee diaktifkan kembali: pulihkan kelas utama, kelas subtest, grup, dan orang tua dari cuplikan `exit`. */
+    reinstateStudent: (id) => {
+      const st = findById(KEYS.users, id);
+      const ex = st && st.exit;
+      if (!st || st.role !== 'siswa' || !ex) return { courses: 0, groups: 0, parents: 0 };
+      const courses = new Set(getAll(KEYS.courses).map(c => c.id));
+      const res = changeEnrollments((ex.enrollments || []).filter(e => courses.has(e.courseId)).map(e => ({ courseId: e.courseId, studentId: id, via: e.via })), []);
+      let groupsBack = 0;
+      const groups = load('lms_groups', []);
+      const want = new Set(ex.groupIds || []);
+      if (want.size) {
+        save('lms_groups', groups.map(g => {
+          if (!want.has(g.id) || (g.memberIds || []).includes(id)) return g;
+          groupsBack++;
+          return Object.assign({}, g, { memberIds: (g.memberIds || []).concat([id]) });
+        }));
+      }
+      let parentsBack = 0;
+      (ex.parentIds || []).forEach(pid => {
+        const pa = findById(KEYS.users, pid);
+        if (!pa || pa.role !== 'orangtua' || (pa.childIds || []).includes(id)) return;
+        update(KEYS.users, pid, { childIds: (pa.childIds || []).concat([id]) });
+        parentsBack++;
+      });
+      update(KEYS.users, id, { kelas: st.kelas || ex.kelas || '', exit: null });
+      if (!st.kelas && ex.kelas) DB.syncStudentMainClass(id, '');
+      DB.logActivity('user.reinstate', `Mengaktifkan kembali mentee "${st.name}"`, id);
+      return { courses: res.added.length, groups: groupsBack, parents: parentsBack };
     },
     /**
      * Ringkasan data milik seorang tutor/admin sebelum akunnya dihapus.
@@ -1774,7 +2599,7 @@
         assignments: by(KEYS.assignments), cbts: by(KEYS.cbts),
         questions: getAll(KEYS.questions).filter(q => q.authorId === id).length,
         courses: getAll(KEYS.courses).filter(c => DB.courseTeacherIds(c).includes(id)).length,
-        futurePlans: getAll(KEYS.classPlans).filter(p => p.teacherId === id && p.date >= today).length
+        futurePlans: getAll(KEYS.classPlans).filter(p => DB.planTeacherIds(p).includes(id) && p.date >= today).length
       };
       out.total = out.materials + out.modules + out.recordings + out.assignments + out.cbts + out.questions;
       return out;
@@ -1812,24 +2637,24 @@
             let next = ids.map(x => (x === id && heir && heir.role === 'guru' ? heir.id : x)).filter(x => x !== id);
             next = [...new Set(next)];
             const patch = { teacherIds: next, teacherId: next[0] || null };
-            if (user.name && c.title && c.title.includes(user.name)) {
-              // Ganti hanya nama tutor di judul (format judul buatan admin dipertahankan).
-              const heirIn = heir && heir.role === 'guru' && heir.name && !c.title.includes(heir.name);
-              let t = heirIn ? c.title.split(user.name).join(heir.name) : c.title.split(user.name).join('');
-              if (!heirIn) {
-                t = t.replace(/\s*&\s*&\s*/g, ' & ')
-                  .replace(/([—•,\-–])\s*&\s*/g, '$1 ')
-                  .replace(/\s*&\s*(?=$|\s*[—•,\-–])/g, '')
-                  .replace(/[\s—•,&\-–]+$/, '').replace(/^[\s—•,&\-–]+/, '').replace(/\s{2,}/g, ' ').trim();
-              }
-              patch.title = t;               // kosong → judul otomatis (DB.courseTitle)
-            }
+            // Judul kelas tidak memuat nama tutor (lihat cleanCourseTitle), jadi cukup data tutornya.
+            const t = cleanCourseTitle(c);
+            if (c.title && t !== c.title) patch.title = t;
             update(KEYS.courses, c.id, patch);
           });
           // Sesi mendatang pindah ke tutor pengganti; riwayat sesi lampau tetap tersimpan.
           const today = ymdOf(new Date());
-          setAll(KEYS.classPlans, getAll(KEYS.classPlans).map(pl => (pl.teacherId === id && pl.date >= today)
-            ? Object.assign({}, pl, { teacherId: heir && heir.role === 'guru' ? heir.id : null, updatedAt: now }) : pl));
+          setAll(KEYS.classPlans, getAll(KEYS.classPlans).map(pl => {
+            const ids = DB.planTeacherIds(pl);
+            if (!ids.includes(id) || pl.date < today) return pl;
+            const next = [...new Set(ids.map(x => (x === id ? (heir && heir.role === 'guru' ? heir.id : null) : x)).filter(Boolean))];
+            return Object.assign({}, pl, { teacherIds: next, teacherId: next[0] || null, updatedAt: now });
+          }));
+          const mps = getAll(KEYS.materialPlans);
+          if (mps.some(m => (m.teacherIds || []).includes(id))) {
+            setAll(KEYS.materialPlans, mps.map(m => ((m.teacherIds || []).includes(id)
+              ? Object.assign({}, m, { teacherIds: [...new Set(m.teacherIds.map(x => (x === id ? (heir && heir.role === 'guru' ? heir.id : null) : x)).filter(Boolean))], updatedAt: now }) : m)));
+          }
           setAll(KEYS.salaries, getAll(KEYS.salaries).filter(s => s.teacherId !== id));
           setAll(KEYS.attendance, getAll(KEYS.attendance).filter(a => a.userId !== id));
         }
@@ -1850,6 +2675,9 @@
         // Kapsul terenkripsi ikut dihapus (tidak ada yang dapat membukanya lagi).
         save('lms_capsules', load('lms_capsules', []).filter(c => c.userId !== id));
         save('lms_capsule_vaults', load('lms_capsule_vaults', []).filter(v => v.userId !== id));
+        // Riwayat jawaban soal & progres kosakata (record per mentee)
+        if (getAll(KEYS.qHistory).some(r => r.userId === id)) setAll(KEYS.qHistory, getAll(KEYS.qHistory).filter(r => r.userId !== id));
+        if (getAll(KEYS.vocabProgress).some(r => r.userId === id)) setAll(KEYS.vocabProgress, getAll(KEYS.vocabProgress).filter(r => r.userId !== id));
         if (global.BlobStore) BlobStore.removePrefix('cap:' + id + ':').catch(() => {});
         // Keep orang tua accounts consistent: drop the link to this child.
         getAll(KEYS.users)
@@ -2066,8 +2894,8 @@
     },
 
     /* ===== Courses ===== */
-    getCourses: () => getAll(KEYS.courses),
-    getCourse: (id) => findById(KEYS.courses, id),
+    getCourses: () => getAll(KEYS.courses).map(withCleanTitle),
+    getCourse: (id) => withCleanTitle(findById(KEYS.courses, id)),
     /** Kelas yang dilindungi password (diatur admin / guru pemilik). */
     hasCoursePassword: (id) => {
       const c = findById(KEYS.courses, id);
@@ -2079,20 +2907,35 @@
       if (!c.password || String(c.password).trim() === '') return true;
       return String(c.password).trim() === String(input || '').trim();
     },
-    getCoursesByTeacher: (tid) => getAll(KEYS.courses).filter(c => DB.courseTeacherIds(c).includes(tid)),
+    getCoursesByTeacher: (tid) => getAll(KEYS.courses).filter(c => DB.courseTeacherIds(c).includes(tid)).map(withCleanTitle),
+    /**
+     * Rapikan judul kelas yang tersimpan (hapus nama tutor dari judul lama).
+     * Dijalankan admin saat masuk; mengembalikan jumlah kelas yang diubah.
+     */
+    tidyCourseTitles: () => {
+      const list = getAll(KEYS.courses);
+      let n = 0;
+      list.forEach(c => { const t = cleanCourseTitle(c); if (c.title && t !== c.title) { c.title = t; n++; } });
+      if (n) setAll(KEYS.courses, list);
+      return n;
+    },
     addCourse: (c) => {
       const rec = Object.assign({ createdAt: Date.now(), mainClasses: [], teacherIds: [] }, c);
       if ((!rec.teacherIds || !rec.teacherIds.length) && rec.teacherId) rec.teacherIds = [rec.teacherId];
       if (rec.teacherIds && rec.teacherIds.length) rec.teacherId = rec.teacherIds[0];
       const created = add(KEYS.courses, rec);
-      // Langsung daftarkan siswa dari kelas utama yang dipilih
-      (created.mainClasses || []).forEach(k => DB.enrollMainClass(created.id, k));
+      // Langsung daftarkan mentee dari kelas utama yang dipilih
+      applyCourseMainClasses(created.id, [], created.mainClasses || []);
       return created;
     },
-    updateCourse: (id, p) => {
+    /** Perubahan kelas utama ikut mendaftarkan/melepas mentee (opts.keepEnrollments untuk penggantian nama). */
+    updateCourse: (id, p, opts) => {
       const patch = Object.assign({}, p);
       if (Array.isArray(patch.teacherIds)) patch.teacherId = patch.teacherIds[0] || null;
-      return update(KEYS.courses, id, patch);
+      const before = Array.isArray(patch.mainClasses) ? findById(KEYS.courses, id) : null;
+      const rec = update(KEYS.courses, id, patch);
+      if (rec && before && !(opts && opts.keepEnrollments)) applyCourseMainClasses(id, before.mainClasses || [], rec.mainClasses || []);
+      return rec;
     },
     deleteCourse: (id) => {
       setAll(KEYS.materials, getAll(KEYS.materials).filter(m => m.courseId !== id));
@@ -2108,7 +2951,9 @@
       setAll(KEYS.attendance, getAll(KEYS.attendance).filter(a => a.courseId !== id));
       setAll(KEYS.payments, getAll(KEYS.payments).filter(p => p.courseId !== id));
       setAll(KEYS.classPlans, getAll(KEYS.classPlans).filter(pl => pl.courseId !== id));
+      setAll(KEYS.materialPlans, getAll(KEYS.materialPlans).filter(m => m.courseId !== id));
       setAll(KEYS.whiteboards, getAll(KEYS.whiteboards).filter(w => w.courseId !== id));
+      if (global.BlobStore) BlobStore.removePrefix(`wb:${id}:`).catch(() => {});
       save('lms_whiteboard_boards', load('lms_whiteboard_boards', []).filter(x => x.courseId !== id));
       remove(KEYS.courses, id);
     },
@@ -2216,6 +3061,74 @@
       return out;
     },
 
+    /* ===== Urutan Materi, Modul & Rekaman =====
+     * heldAt    : waktu pertemuan materi/modul itu diajarkan (boleh berbeda dari hari konten dibuat).
+     *             Rekaman memakai recordedAt. Data lama tanpa keduanya memakai createdAt.
+     * sortKey   : posisi urutan kelas. Bawaannya = waktu pertemuan, sehingga yang paling awal
+     *             tampil paling atas. Tombol ▲▼ menukar posisi dengan tetangganya.
+     */
+    contentWhen: (rec) => (rec ? Number(rec.heldAt) || Number(rec.recordedAt) || Number(rec.createdAt) || 0 : 0),
+    contentOrderOf: (rec) => (rec && Number.isFinite(Number(rec.sortKey)) && rec.sortKey !== null && rec.sortKey !== '' ? Number(rec.sortKey) : DB.contentWhen(rec)),
+    /** Pembanding "Urutan kelas": posisi (naik), lalu waktu pertemuan, lalu waktu dibuat. */
+    contentCmp: (a, b) => (DB.contentOrderOf(a) - DB.contentOrderOf(b)) || (DB.contentWhen(a) - DB.contentWhen(b))
+      || ((Number(a.createdAt) || 0) - (Number(b.createdAt) || 0)) || String(a.id).localeCompare(String(b.id)),
+    sortContent: (list) => (list || []).slice().sort(DB.contentCmp),
+    /**
+     * Naikkan (dir -1) atau turunkan (dir +1) satu konten dalam urutan kelasnya.
+     * Hanya kunci yang berubah ditulis; posisi dibuat naik ketat agar tidak ada yang seri.
+     * @returns {boolean} true bila urutan berubah
+     */
+    moveContent: (kind, id, dir) => {
+      const key = { material: KEYS.materials, module: KEYS.modules, recording: KEYS.recordings }[kind];
+      if (!key) return false;
+      const rec = findById(key, id);
+      if (!rec) return false;
+      const list = DB.sortContent(getAll(key).filter(x => x.courseId === rec.courseId));
+      const i = list.findIndex(x => x.id === id);
+      const j = i + (dir < 0 ? -1 : 1);
+      if (i < 0 || j < 0 || j >= list.length) return false;
+      const keys = list.map(DB.contentOrderOf);
+      const arranged = list.slice();
+      arranged[i] = list[j];
+      arranged[j] = list[i];
+      for (let n = 1; n < keys.length; n++) if (keys[n] <= keys[n - 1]) keys[n] = keys[n - 1] + 1;
+      const patch = new Map();
+      arranged.forEach((x, n) => { if (DB.contentOrderOf(x) !== keys[n]) patch.set(x.id, keys[n]); });
+      if (!patch.size) return false;
+      setAll(key, getAll(key).map(x => (patch.has(x.id) ? Object.assign({}, x, { sortKey: patch.get(x.id) }) : x)));
+      return true;
+    },
+    /** Pertemuan kelas yang bisa dipilih sebagai waktu konten (terbaru dulu, tidak termasuk yang dibatalkan). */
+    contentMeetingOptions: (courseId) => getAll(KEYS.classPlans)
+      .filter(p => p.courseId === courseId && p.status !== 'cancelled' && p.date)
+      .map(p => ({ id: p.id, ts: DB.planStartTs(p), plan: p }))
+      .filter(x => x.ts)
+      .sort((a, b) => b.ts - a.ts),
+    /** Waktu mulai pertemuan (ms). Tanggal & jam rencana kelas tercatat menurut zona waktu tampilan. */
+    planStartTs: (p) => {
+      if (!p || !/^\d{4}-\d{2}-\d{2}$/.test(String(p.date || ''))) return 0;
+      const hm = /^\d{2}:\d{2}$/.test(String(p.time || '')) ? p.time : '00:00';
+      const t = global.UI && UI.tzInputToUtc ? UI.tzInputToUtc(p.date + 'T' + hm) : new Date(p.date + 'T' + hm + ':00').getTime();
+      return Number.isFinite(t) ? t : 0;
+    },
+    /** Waktu selesai pertemuan (ms): jam selesai, atau jam mulai + 90 menit. */
+    planEndTs: (p) => {
+      const start = DB.planStartTs(p);
+      if (!start) return 0;
+      const end = DB.timeToMinutes(p.endTime);
+      const begin = DB.timeToMinutes(p.time);
+      if (end != null && begin != null && end > begin) return start + (end - begin) * 60000;
+      return start + (begin == null ? 24 * 60 - 1 : PLAN_MINUTES) * 60000;
+    },
+    /** Waktu bawaan konten baru: pertemuan hari ini yang paling dekat, bila tidak ada → sekarang. */
+    defaultContentWhen: (courseId, now) => {
+      const t = now || Date.now();
+      const ymd = DB.nowParts().ymd;
+      const today = DB.contentMeetingOptions(courseId).filter(x => x.plan.date === ymd);
+      if (!today.length) return t;
+      return today.slice().sort((a, b) => Math.abs(a.ts - t) - Math.abs(b.ts - t))[0].ts;
+    },
+
     /* ===== Materials ===== */
     getMaterials: () => getAll(KEYS.materials),
     getMaterial: (id) => findById(KEYS.materials, id),
@@ -2265,9 +3178,11 @@
     getEnrollmentsByStudent: (sid) => getAll(KEYS.enrollments).filter(e => e.studentId === sid),
     getEnrollmentsByCourse: (cid) => getAll(KEYS.enrollments).filter(e => e.courseId === cid),
     isEnrolled: (cid, sid) => !!getAll(KEYS.enrollments).find(e => e.courseId === cid && e.studentId === sid),
-    enroll: (cid, sid) => {
-      if (DB.isEnrolled(cid, sid)) return null;
-      return add(KEYS.enrollments, { courseId: cid, studentId: sid, enrolledAt: Date.now() });
+    /** via: 'self' (mentee bergabung sendiri), 'manual' (admin/tutor), 'main' (mengikuti kelas utama). */
+    enroll: (cid, sid, via) => {
+      const st = findById(KEYS.users, sid);
+      if (st && (st.status || 'Aktif') === 'Dikeluarkan') return null;      // mentee yang dikeluarkan tidak dapat didaftarkan
+      return changeEnrollments([{ courseId: cid, studentId: sid, via: via || 'manual' }], []).added[0] || null;
     },
     unenroll: (cid, sid) => {
       setAll(KEYS.enrollments, getAll(KEYS.enrollments).filter(e => !(e.courseId === cid && e.studentId === sid)));
@@ -2280,10 +3195,83 @@
     addQuestion: (q) => add(KEYS.questions, Object.assign({ createdAt: Date.now() }, q)),
     updateQuestion: (id, p) => update(KEYS.questions, id, p),
     deleteQuestion: (id) => {
-      // Remove this question from any CBTs that reference it
-      const cbts = getAll(KEYS.cbts).map(c => Object.assign({}, c, { questionIds: (c.questionIds || []).filter(qid => qid !== id) }));
-      setAll(KEYS.cbts, cbts);
+      // Lepas soal dari ujian yang memakainya (daftar lama & per bagian subtest).
+      const list = getAll(KEYS.cbts);
+      let changed = false;
+      list.forEach(c => {
+        const uses = (c.questionIds || []).includes(id) || (c.sections || []).some(s => (s.questionIds || []).includes(id));
+        if (!uses) return;
+        changed = true;
+        c.questionIds = (c.questionIds || []).filter(qid => qid !== id);
+        if (Array.isArray(c.sections)) c.sections = c.sections.map(s => Object.assign({}, s, { questionIds: (s.questionIds || []).filter(qid => qid !== id) }));
+      });
+      if (changed) setAll(KEYS.cbts, list);
       remove(KEYS.questions, id);
+    },
+
+    /* ===== Teks Bacaan (stimulus bersama beberapa soal) =====
+     * { id, title, subject, html, authorId, createdAt, updatedAt }. Soal menautkannya
+     * lewat `passageId`; saat ujian teks tampil sekali di atas kelompok soalnya. */
+    getPassages: () => getAll(KEYS.passages),
+    getPassage: (id) => (id ? findById(KEYS.passages, id) : null),
+    questionsOfPassage: (pid) => getAll(KEYS.questions).filter(q => q.passageId === pid),
+    /** Soal sebuah teks bacaan dalam urutan yang diatur di Bank Soal → Teks Bacaan. */
+    passageQuestions: (pid) => DB.questionsOfPassage(pid).sort((a, b) => ((Number(a.passageOrder) || 0) - (Number(b.passageOrder) || 0))
+      || ((a.createdAt || 0) - (b.createdAt || 0)) || String(a.id).localeCompare(String(b.id))),
+    nextPassageOrder: (pid) => DB.questionsOfPassage(pid).reduce((m, q) => Math.max(m, (Number(q.passageOrder) || 0) + 1), 0),
+    /** Pindahkan soal naik (-1) / turun (+1) di dalam teksnya. */
+    movePassageQuestion: (qid, dir) => {
+      const q = findById(KEYS.questions, qid);
+      if (!q || !q.passageId) return false;
+      const list = DB.passageQuestions(q.passageId);
+      const i = list.findIndex(x => x.id === qid);
+      const j = i + (dir < 0 ? -1 : 1);
+      if (i < 0 || j < 0 || j >= list.length) return false;
+      [list[i], list[j]] = [list[j], list[i]];
+      const order = new Map(list.map((x, n) => [x.id, n]));
+      setAll(KEYS.questions, getAll(KEYS.questions).map(x => (order.has(x.id) && Number(x.passageOrder) !== order.get(x.id) ? Object.assign({}, x, { passageOrder: order.get(x.id) }) : x)));
+      return true;
+    },
+    addPassage: (p) => add(KEYS.passages, Object.assign({ createdAt: Date.now(), updatedAt: Date.now(), title: '', html: '' }, p)),
+    updatePassage: (id, patch) => update(KEYS.passages, id, Object.assign({ updatedAt: Date.now() }, patch)),
+    /** Hapus teks bacaan; soal yang menautkannya tetap ada tanpa teks. */
+    deletePassage: (id) => {
+      const qs = getAll(KEYS.questions);
+      if (qs.some(q => q.passageId === id)) setAll(KEYS.questions, qs.map(q => (q.passageId === id ? Object.assign({}, q, { passageId: null }) : q)));
+      remove(KEYS.passages, id);
+    },
+    /** Teks bacaan dengan isi sama dipakai ulang (impor berulang tidak menggandakan teks). */
+    passageKey: (h) => {
+      const src = String(h || '');
+      if (passageKeyCache.has(src)) return passageKeyCache.get(src);
+      const k = (global.RichText ? RichText.plain(src, 20000) : src).toLowerCase().replace(/\s+/g, ' ').trim();
+      if (passageKeyCache.size > 500) passageKeyCache.clear();
+      passageKeyCache.set(src, k);
+      return k;
+    },
+    /** Teks bacaan tersimpan yang isinya sama (tanpa membuat baru). */
+    findPassage: (p) => {
+      const k = DB.passageKey(p && p.html);
+      if (!k) return null;
+      return getAll(KEYS.passages).find(x => DB.passageKey(x.html) === k && (!p.subject || !x.subject || x.subject === p.subject)) || null;
+    },
+    findOrCreatePassage: (p, authorId) => {
+      if (!DB.passageKey(p.html)) return null;
+      const hit = DB.findPassage(p);
+      if (hit) return hit;
+      return DB.addPassage({ title: String(p.title || '').replace(/[<>]/g, '').trim().slice(0, 120), subject: p.subject || '', html: p.html, authorId, source: p.source || '' });
+    },
+    /** Kelompokkan id soal agar soal dengan teks bacaan yang sama berurutan (posisi soal pertama dipertahankan). */
+    groupByPassage: (ids) => {
+      const out = [], placed = new Set();
+      const pidOf = (id) => { const q = findById(KEYS.questions, id); return q && q.passageId ? q.passageId : null; };
+      (ids || []).forEach(id => {
+        if (placed.has(id)) return;
+        const pid = pidOf(id);
+        if (!pid) { out.push(id); placed.add(id); return; }
+        ids.forEach(other => { if (!placed.has(other) && pidOf(other) === pid) { out.push(other); placed.add(other); } });
+      });
+      return out;
     },
 
     /* ===== CBT (Computer Based Test) ===== */
@@ -2295,12 +3283,93 @@
       c.courseId === cid || (Array.isArray(c.courseIds) && c.courseIds.includes(cid))),
     addCbt: (c) => add(KEYS.cbts, Object.assign({ createdAt: Date.now(), questionIds: [] }, c)),
     updateCbt: (id, p) => update(KEYS.cbts, id, p),
+    /* ===== Ujian susulan & tambahan waktu per mentee =====
+     * cbt.extensions[studentId] = { kind, startAt, endAt, minutes, at, by, reason }
+     *   kind 'susulan' → jadwal pribadi untuk mentee yang belum mengerjakan.
+     *   kind 'waktu'   → mentee yang sudah mulai tetapi belum terkirim (lupa kirim / putus
+     *                    jaringan) mendapat `minutes` menit lagi pada bagian yang sedang
+     *                    dikerjakan, dan ujian tetap terbuka baginya sampai endAt.
+     */
+    cbtExtension: (cbt, studentId) => {
+      const x = cbt && cbt.extensions && studentId ? cbt.extensions[studentId] : null;
+      return x && typeof x === 'object' && Number(x.endAt) > 0 ? x : null;
+    },
+    /** Jadwal efektif seorang mentee: jadwal ujian, diperluas oleh susulan/tambahan waktunya. */
+    cbtWindowFor: (cbt, studentId) => {
+      const x = DB.cbtExtension(cbt, studentId);
+      if (!cbt) return { startAt: 0, endAt: 0, ext: null };
+      if (!x) return { startAt: cbt.startAt, endAt: cbt.endAt, ext: null };
+      // Susulan memakai jadwal pribadinya (boleh sesudah jadwal utama berakhir).
+      const startAt = x.kind === 'susulan' && Number(x.startAt) > 0 ? Number(x.startAt) : cbt.startAt;
+      return { startAt, endAt: Math.max(cbt.endAt, Number(x.endAt)), ext: x };
+    },
+    /** Beri (ext) atau cabut (null) susulan/tambahan waktu untuk beberapa mentee sekaligus. */
+    setCbtExtensions: (cbtId, studentIds, ext, actor) => {
+      const cbt = findById(KEYS.cbts, cbtId);
+      if (!cbt) return null;
+      const next = Object.assign({}, cbt.extensions || {});
+      const now = Date.now();
+      (studentIds || []).forEach(id => {
+        if (!ext) { delete next[id]; return; }
+        next[id] = {
+          kind: ext.kind === 'susulan' ? 'susulan' : 'waktu',
+          startAt: ext.kind === 'susulan' ? Number(ext.startAt) || now : null,
+          endAt: Number(ext.endAt),
+          minutes: ext.kind === 'waktu' ? Math.max(1, Math.min(600, Math.round(Number(ext.minutes) || 0))) : null,
+          at: now, by: actor ? actor.id : null,
+          reason: String(ext.reason || '').replace(/[<>]/g, '').trim().slice(0, 200)
+        };
+      });
+      return update(KEYS.cbts, cbtId, { extensions: next });
+    },
     deleteCbt: (id) => {
       // Putaran remedial ikut terhapus bersama ujian induknya.
       const ids = new Set([id].concat(getAll(KEYS.cbts).filter(c => c.remedialOf === id).map(c => c.id)));
       setAll(KEYS.cbtAttempts, getAll(KEYS.cbtAttempts).filter(a => !ids.has(a.cbtId)));
+      const contribs = getAll(KEYS.cbtContribs);
+      if (contribs.some(x => ids.has(x.cbtId))) setAll(KEYS.cbtContribs, contribs.filter(x => !ids.has(x.cbtId)));
       setAll(KEYS.cbts, getAll(KEYS.cbts).filter(c => !ids.has(c.id)));
     },
+
+    /* ===== CBT Tryout =====
+     * Admin membuat tryout untuk semua mentee (kind 'tryout', status draft → published).
+     * Tutor menyetor soal per subtest lewat lms_cbt_contribs (pending → accepted/rejected);
+     * hanya admin yang menulis record tryout. Server menyembunyikan draf dari mentee & orang tua. */
+    isTryout: (c) => !!c && c.kind === 'tryout',
+    tryoutOpenForStudents: (c, now) => !!c && c.status === 'published' && (Number(c.publishAt) || 0) <= (now || Date.now()),
+    getTryouts: () => getAll(KEYS.cbts).filter(c => c.kind === 'tryout'),
+    /** Bagian tryout apa adanya (termasuk yang belum berisi soal), urut UTBK. */
+    tryoutSections: (c) => (Array.isArray(c && c.sections) ? c.sections : []).slice()
+      .sort((a, b) => subtestOrder(a.subtest) - subtestOrder(b.subtest)),
+    getCbtContribs: (cbtId) => getAll(KEYS.cbtContribs).filter(x => !cbtId || x.cbtId === cbtId),
+    cbtContribId: (cbtId, qid) => 'cc_' + cbtId + '_' + qid,
+    /** Subtest tempat tutor boleh menyetor: subtest yang diampu + subtest kelas yang diajar (kosong = semua). */
+    tutorTryoutSubtests: (user) => {
+      if (!user || user.role === 'admin') return DB.SUBTEST_NAMES.slice();
+      const out = new Set(DB.userSubjects(findById(KEYS.users, user.id) || user).filter(n => DB.SUBTEST_NAMES.includes(n)));
+      DB.getCoursesByTeacher(user.id).forEach(c => { if (c.subtest && DB.SUBTEST_NAMES.includes(c.subtest)) out.add(c.subtest); });
+      // Tutor subtest induk juga menyetor untuk variannya (mis. LBI → LBI Saintek & LBI Soshum), dan sebaliknya.
+      [...out].forEach(n => DB.subtestFamilyMembers(DB.subtestFamily(n)).forEach(m => out.add(m.name)));
+      return out.size ? DB.SUBTEST_NAMES.filter(n => out.has(n)) : DB.SUBTEST_NAMES.slice();
+    },
+    addCbtContribs: (cbtId, subtest, qids, user) => {
+      const list = getAll(KEYS.cbtContribs);
+      const have = new Set(list.map(x => x.id));
+      const now = Date.now();
+      const added = [];
+      (qids || []).forEach((qid, i) => {
+        const id = DB.cbtContribId(cbtId, qid);
+        if (have.has(id)) return;
+        const rec = { id, cbtId, subtest, questionId: qid, by: user.id, at: now + i, status: 'pending' };
+        list.push(rec); added.push(rec); have.add(id);
+      });
+      if (added.length) setAll(KEYS.cbtContribs, list);
+      return added;
+    },
+    reviewCbtContrib: (id, status, reviewer, note) => update(KEYS.cbtContribs, id, {
+      status, reviewedBy: reviewer ? reviewer.id : null, reviewedAt: Date.now(), note: String(note || '').slice(0, 300)
+    }),
+    deleteCbtContrib: (id) => remove(KEYS.cbtContribs, id),
     /** Apakah sebuah CBT ditujukan untuk siswa ini?
      * Cocok bila: targetClasses memuat ALL_CLASSES, memuat kelas (tingkat)
      * siswa, atau siswa terdaftar di salah satu kelas mata pelajaran tujuan.
@@ -2331,6 +3400,8 @@
       const staged = DB.studentStagedBatch(studentId);
       return getAll(KEYS.cbts).filter(c => DB.cbtTargetsStudent(c, student)).filter(c => {
         if (tried.has(c.id)) return true;
+        // Tryout: draf tidak pernah tampil; yang terbit terjadwal baru tampil sejak publishAt.
+        if (DB.isTryout(c) && !DB.tryoutOpenForStudents(c)) return false;
         if (c.active === false) return false;
         if (c.remedialOf && DB.getSettings().remedialEnabled === false) return false;
         if (staged && !DB.contentOpenForBatch(c, staged)) return false;
@@ -2341,6 +3412,7 @@
     /** Daftar kelas (tingkat) tujuan dalam bentuk teks siap tampil. */
     cbtTargetLabel: (cbt) => {
       if (cbt.remedialOf) return `${(cbt.targetStudentIds || []).length} peserta remedial`;
+      if (DB.isTryout(cbt)) return 'Semua mentee (Tryout)';
       const tc = Array.isArray(cbt.targetClasses) ? cbt.targetClasses : [];
       if (tc.includes(ALL_CLASSES)) return 'Semua Kelas';
       if (tc.length === 0) return '-';
@@ -2370,6 +3442,51 @@
         questionIds: qids,
         durationMinutes: cbt.durationMinutes || 30
       }];
+    },
+
+    /**
+     * Kelompok pilihan sebuah ujian (mis. tryout dengan LBI Saintek & LBI Soshum):
+     * bagian yang bertanda `choice` sama dan berisi soal. Mentee mengerjakan satu per kelompok.
+     * @returns {Array<{key, label, options: section[]}>}
+     */
+    cbtChoiceGroups: (cbt) => {
+      const map = new Map();
+      DB.cbtSections(cbt).forEach(s => { if (s.choice) { if (!map.has(s.choice)) map.set(s.choice, []); map.get(s.choice).push(s); } });
+      return [...map].filter(([, list]) => list.length >= 2).map(([key, options]) => {
+        const base = BASE_SUBTESTS.find(b => b.code === key);
+        return { key, label: base ? base.name : key, options };
+      });
+    },
+    /** Bagian yang dikerjakan seorang peserta: tiap kelompok pilihan disaring sesuai pilihannya (attempt.sectionChoice). */
+    attemptSections: (cbt, attempt) => {
+      const secs = DB.cbtSections(cbt);
+      const groups = DB.cbtChoiceGroups(cbt);
+      const ch = attempt && attempt.sectionChoice && typeof attempt.sectionChoice === 'object' ? attempt.sectionChoice : null;
+      if (!groups.length || !ch) return secs;
+      const drop = new Set();
+      groups.forEach(g => {
+        const pick = ch[g.key];
+        if (pick && g.options.some(o => o.subtest === pick)) g.options.forEach(o => { if (o.subtest !== pick) drop.add(o.subtest); });
+      });
+      return secs.filter(s => !drop.has(s.subtest));
+    },
+    attemptQuestionIds: (cbt, attempt) => DB.attemptSections(cbt, attempt).flatMap(s => s.questionIds || []),
+    /** Rencana pengerjaan untuk daftar ujian: kelompok pilihan dihitung sekali (soal terbanyak bila belum dipilih). */
+    cbtPlan: (cbt, attempt) => {
+      const chosen = !!(attempt && attempt.sectionChoice);
+      const secs = chosen ? DB.attemptSections(cbt, attempt) : DB.cbtSections(cbt);
+      const groups = chosen ? [] : DB.cbtChoiceGroups(cbt);
+      const inGroup = new Map();
+      groups.forEach(g => g.options.forEach(o => inGroup.set(o.subtest, g)));
+      const items = [];
+      const seen = new Set();
+      secs.forEach(sec => {
+        const g = inGroup.get(sec.subtest);
+        if (!g) { items.push({ section: sec }); return; }
+        if (!seen.has(g.key)) { seen.add(g.key); items.push({ group: g }); }
+      });
+      const qOf = (it) => (it.section ? (it.section.questionIds || []).length : Math.max(...it.group.options.map(o => (o.questionIds || []).length)));
+      return { items, parts: items.length, questions: items.reduce((n, it) => n + qOf(it), 0) };
     },
 
     getCbtAttempts: () => getAll(KEYS.cbtAttempts),
@@ -2510,43 +3627,83 @@
       return out.sort((x, y) => y.weight - x.weight);
     },
 
-    /* ===== Whiteboard per kelas ===== */
+    /* ===== Whiteboard per kelas =====
+     * Satu rekaman lms_whiteboards = satu papan (biasanya satu per materi/pertemuan):
+     * { id, courseId, title, topic, planId, createdBy, createdAt, strokes, board, pages, pageData,
+     *   media:[{key,bytes,at}], thumb, revision, updatedAt, updatedBy }.
+     * Rekaman lama (satu papan per kelas, tanpa judul) tetap terbaca sebagai "Papan Kelas". */
+    WB_MEDIA_LIMIT: 8 * 1024 * 1024,
     getWhiteboards: () => getAll(KEYS.whiteboards),
-    getWhiteboard: (courseId) => getAll(KEYS.whiteboards).find(w => w.courseId === courseId) || null,
-    saveWhiteboard: (courseId, state, actor) => {
+    getCourseBoards: (courseId) => getAll(KEYS.whiteboards).filter(w => w.courseId === courseId)
+      .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)),
+    getWhiteboardBoard: (id) => (id ? findById(KEYS.whiteboards, id) : null),
+    boardTitle: (b) => (b && String(b.title || '').trim()) || 'Papan Kelas',
+    /** Total ukuran PDF/gambar papan satu kelas (dibatasi agar database tidak membengkak). */
+    whiteboardMediaBytes: (courseId) => DB.getCourseBoards(courseId)
+      .reduce((n, b) => n + (b.media || []).reduce((m, x) => m + (Number(x.bytes) || 0), 0), 0),
+    createWhiteboardBoard: (courseId, meta, actor) => {
       const course = findById(KEYS.courses, courseId);
-      if (!course || !DB.canEditWhiteboard(actor, course)) {
-        throw new Error('Aktor tidak berhak mengubah whiteboard kelas ini.');
-      }
+      if (!course || !DB.canEditWhiteboard(actor, course)) throw new Error('Hanya admin/tutor kelas yang dapat membuat papan.');
+      const m = meta || {};
+      const title = String(m.title || '').replace(/[<>]/g, '').trim().slice(0, 100);
+      if (!title) throw new Error('Judul papan wajib diisi.');
+      return add(KEYS.whiteboards, {
+        id: uid('wb'), courseId, title, topic: String(m.topic || '').replace(/[<>]/g, '').trim().slice(0, 120),
+        planId: m.planId || null, createdBy: actor.id, createdAt: Date.now(), schemaVersion: 2,
+        strokes: [], board: m.board || undefined, media: [], revision: 0, updatedAt: 0
+      });
+    },
+    updateWhiteboardMeta: (id, patch, actor) => {
+      const rec = findById(KEYS.whiteboards, id);
+      if (!rec || !DB.canEditWhiteboard(actor, findById(KEYS.courses, rec.courseId))) throw new Error('Anda tidak berhak mengubah papan ini.');
+      const p = {};
+      if (patch.title != null) { p.title = String(patch.title).replace(/[<>]/g, '').trim().slice(0, 100); if (!p.title) throw new Error('Judul papan wajib diisi.'); }
+      if (patch.topic != null) p.topic = String(patch.topic).replace(/[<>]/g, '').trim().slice(0, 120);
+      if (patch.planId !== undefined) p.planId = patch.planId || null;
+      return update(KEYS.whiteboards, id, p);
+    },
+    /** Hapus papan beserta simpanan versinya dan berkas PDF/gambarnya. */
+    deleteWhiteboardBoard: (id, actor) => {
+      const rec = findById(KEYS.whiteboards, id);
+      if (!rec) return;
+      if (!DB.canEditWhiteboard(actor, findById(KEYS.courses, rec.courseId))) throw new Error('Anda tidak berhak menghapus papan ini.');
+      save('lms_whiteboard_boards', load('lms_whiteboard_boards', []).filter(x => x.boardId !== id));
+      remove(KEYS.whiteboards, id);
+      if (global.BlobStore) BlobStore.removePrefix(`wb:${rec.courseId}:${id}:`).catch(() => {});
+    },
+    saveWhiteboard: (boardId, state, actor) => {
       const list = getAll(KEYS.whiteboards);
-      const i = list.findIndex(w => w.courseId === courseId);
+      const i = list.findIndex(w => w.id === boardId);
       const prev = i >= 0 ? list[i] : null;
-      const rec = Object.assign({
-        id: prev ? prev.id : uid('wb'), courseId, schemaVersion: 1,
-        strokes: [], revision: 0, createdAt: prev ? prev.createdAt : Date.now()
-      }, prev || {}, state || {}, {
-        courseId,
-        revision: Math.max(Number(prev && prev.revision) || 0, Number(state && state.revision) || 0) + 1,
+      const course = prev && findById(KEYS.courses, prev.courseId);
+      if (!prev) throw new Error('Papan tidak ditemukan. Mungkin sudah dihapus.');
+      if (!course || !DB.canEditWhiteboard(actor, course)) throw new Error('Aktor tidak berhak mengubah whiteboard kelas ini.');
+      const rec = Object.assign({}, prev, state || {}, {
+        id: prev.id, courseId: prev.courseId, title: prev.title, topic: prev.topic, planId: prev.planId,
+        createdBy: prev.createdBy || (actor && actor.id) || null, createdAt: prev.createdAt || Date.now(),
+        revision: Math.max(Number(prev.revision) || 0, Number(state && state.revision) || 0) + 1,
         updatedAt: Date.now(), updatedBy: actor && actor.id ? actor.id : null
       });
-      if (i >= 0) list[i] = rec; else list.push(rec);
+      list[i] = rec;
       save(KEYS.whiteboards, list);
       return rec;
     },
-    /* Riwayat versi & papan tersimpan per kelas.
-     * { id, courseId, type:'version'|'board', name, auto, createdAt, createdBy,
+    /* Riwayat versi & papan tersimpan per papan.
+     * { id, courseId, boardId, type:'version'|'board', name, auto, createdAt, createdBy,
      *   objects:[...], board:{w,h,bg,template} }
-     * Batas: 15 versi + 20 papan per kelas agar localStorage tidak penuh. */
-    getWhiteboardSaves: (courseId, type) => load('lms_whiteboard_boards', [])
-      .filter(x => x.courseId === courseId && (!type || x.type === type))
+     * Batas: 15 versi + 20 simpanan per papan agar localStorage tidak penuh.
+     * Simpanan lama tanpa boardId tampil di semua papan kelas itu. */
+    getWhiteboardSaves: (courseId, type, boardId) => load('lms_whiteboard_boards', [])
+      .filter(x => x.courseId === courseId && (!type || x.type === type) && (!boardId || !x.boardId || x.boardId === boardId))
       .sort((a, b) => b.createdAt - a.createdAt),
     addWhiteboardSave: (courseId, entry, actor) => {
       const course = findById(KEYS.courses, courseId);
       if (!course || !DB.canEditWhiteboard(actor, course)) throw new Error('Hanya admin/tutor kelas yang dapat menyimpan papan.');
       const type = entry.type === 'board' ? 'board' : 'version';
       const name = String(entry.name || '').trim().slice(0, 80) || (type === 'board' ? 'Papan tanpa judul' : 'Versi otomatis');
+      const boardId = entry.boardId || null;
       const rec = {
-        id: uid('wbs'), courseId, type, name, auto: !!entry.auto,
+        id: uid('wbs'), courseId, boardId, type, name, auto: !!entry.auto,
         createdAt: Date.now(), createdBy: actor.id,
         objects: JSON.parse(JSON.stringify(entry.objects || [])),
         board: Object.assign({}, entry.board || {})
@@ -2554,7 +3711,7 @@
       let list = load('lms_whiteboard_boards', []);
       list.push(rec);
       const LIMIT = { version: 15, board: 20 };
-      const mine = list.filter(x => x.courseId === courseId && x.type === type).sort((a, b) => b.createdAt - a.createdAt);
+      const mine = list.filter(x => x.courseId === courseId && x.type === type && (x.boardId || null) === boardId).sort((a, b) => b.createdAt - a.createdAt);
       if (mine.length > LIMIT[type]) {
         const drop = new Set(mine.slice(LIMIT[type]).map(x => x.id));
         list = list.filter(x => !drop.has(x.id));
@@ -2588,14 +3745,76 @@
     getAttendanceByCourse: (cid) => getAll(KEYS.attendance).filter(a => a.courseId === cid),
     getAttendanceByUser: (uid) => getAll(KEYS.attendance).filter(a => a.userId === uid),
     getAttendanceByCourseDate: (cid, date) => getAll(KEYS.attendance).filter(a => a.courseId === cid && a.date === date),
-    getAttendanceRecord: (cid, uid, date) =>
-      getAll(KEYS.attendance).find(a => a.courseId === cid && a.userId === uid && a.date === date) || null,
-    upsertAttendance: (cid, uid, role, date, status, note) => {
+    /**
+     * Catatan presensi satu orang pada satu pertemuan. Kelas dengan beberapa sesi
+     * di hari yang sama dibedakan lewat `planId`; catatan lama tanpa planId
+     * dianggap milik sesi pertama hari itu.
+     */
+    getAttendanceRecord: (cid, uid, date, planId) => {
+      const list = getAll(KEYS.attendance).filter(a => a.courseId === cid && a.userId === uid && a.date === date);
+      if (!planId) return list.find(a => !a.planId) || list[0] || null;
+      const exact = list.find(a => a.planId === planId);
+      if (exact) return exact;
+      const first = DB.getPlansForCourseDate(cid, date).filter(p => p.status !== 'cancelled')[0];
+      return (!first || first.id === planId) ? (list.find(a => !a.planId) || null) : null;
+    },
+    /** Semua catatan presensi satu pertemuan (sesi tertentu bila planId diisi). */
+    getSessionAttendance: (cid, date, planId) => getAll(KEYS.attendance).filter(a => a.courseId === cid && a.date === date)
+      .filter(a => {
+        if (!planId || a.planId === planId) return true;
+        if (a.planId) return false;
+        const first = DB.getPlansForCourseDate(cid, date).filter(p => p.status !== 'cancelled')[0];
+        return !first || first.id === planId;
+      }),
+    /**
+     * Isi/ubah presensi. opts: { planId, actor } — actor dicatat sebagai pengisi
+     * (markedBy) dan wajib berhak (DB.canTakeAttendance) bila bukan admin.
+     */
+    upsertAttendance: (cid, uid, role, date, status, note, opts) => {
+      const o = opts || {};
       // Validasi: hanya status resmi yang boleh disimpan.
       if (!ATT_KEYS.includes(status)) throw new Error('Status presensi tidak dikenal: ' + status);
-      const existing = DB.getAttendanceRecord(cid, uid, date);
-      if (existing) return update(KEYS.attendance, existing.id, { role, status, note: note || '' });
-      return add(KEYS.attendance, { courseId: cid, userId: uid, role, date, status, note: note || '', createdAt: Date.now() });
+      if (o.actor && !DB.canTakeAttendance(o.actor, findById(KEYS.courses, cid), date, o.planId)) {
+        throw new Error('Presensi pertemuan ini hanya dapat diisi tutor yang mengajar sesi tersebut atau admin.');
+      }
+      const stamp = { markedBy: o.actor ? o.actor.id : null, markedAt: Date.now() };
+      const existing = DB.getAttendanceRecord(cid, uid, date, o.planId);
+      if (existing) {
+        // Status berubah → notifikasi Alfa boleh dikirim lagi untuk status baru.
+        if (existing.status !== status) stamp.notifiedAt = null;
+        return update(KEYS.attendance, existing.id, Object.assign({ role, status, note: note || '', planId: o.planId || existing.planId || null }, stamp));
+      }
+      return add(KEYS.attendance, Object.assign({ courseId: cid, userId: uid, role, date, planId: o.planId || null, status, note: note || '', createdAt: Date.now() }, stamp));
+    },
+    /** Kosongkan presensi satu orang (salah isi). Mengembalikan catatan yang dihapus. */
+    clearAttendance: (cid, uid, date, opts) => {
+      const o = opts || {};
+      if (o.actor && !DB.canTakeAttendance(o.actor, findById(KEYS.courses, cid), date, o.planId)) {
+        throw new Error('Presensi pertemuan ini hanya dapat diubah tutor yang mengajar sesi tersebut atau admin.');
+      }
+      const rec = DB.getAttendanceRecord(cid, uid, date, o.planId);
+      if (rec) remove(KEYS.attendance, rec.id);
+      return rec;
+    },
+    /** Ubah satu catatan presensi (status/catatan) menurut id — dipakai Log Presensi admin. */
+    updateAttendance: (id, patch, actor) => {
+      const rec = findById(KEYS.attendance, id);
+      if (!rec) return null;
+      const status = patch.status || rec.status;
+      if (!ATT_KEYS.includes(status)) throw new Error('Status presensi tidak dikenal: ' + status);
+      if (actor && !DB.canTakeAttendance(actor, findById(KEYS.courses, rec.courseId), rec.date, rec.planId)) {
+        throw new Error('Presensi pertemuan ini hanya dapat diubah tutor yang mengajar sesi tersebut atau admin.');
+      }
+      const next = { status, note: patch.note != null ? String(patch.note).slice(0, 500) : (rec.note || ''), markedBy: actor ? actor.id : null, markedAt: Date.now() };
+      if (status !== rec.status) next.notifiedAt = null;
+      return update(KEYS.attendance, id, next);
+    },
+    /** Tandai notifikasi Alfa sudah dikirim, agar "Selesai" yang diklik ulang tidak mengirim dua kali. */
+    markAttendanceNotified: (id) => update(KEYS.attendance, id, { notifiedAt: Date.now() }),
+    /** Pulihkan catatan presensi yang baru dihapus (tombol "Urungkan"). */
+    restoreAttendance: (rec) => {
+      if (!rec || !rec.id || findById(KEYS.attendance, rec.id)) return null;
+      return add(KEYS.attendance, Object.assign({}, rec));
     },
     deleteAttendance: (id) => remove(KEYS.attendance, id),
 
@@ -2677,6 +3896,137 @@
       return v >= 0 && v <= 100 ? v : 75;
     },
 
+    /* ===== Status pendidikan & batas ketidakhadiran =====
+     * Batas dihitung dari catatan presensi berstatus terhitung (bawaan: Alfa) per bulan
+     * atau sepanjang program; sesi yang dibatalkan tidak dihitung. */
+    eduStatusMeta: (key) => EDU_STATUSES.find(s => s.key === key) || null,
+    eduStatusLabel: (key) => { const m = DB.eduStatusMeta(key); return m ? m.label : 'Belum diisi'; },
+    /** Teks bebas (kolom Excel) → kunci status pendidikan; '' bila tidak dikenali. */
+    parseEduStatus: (v) => {
+      const flat = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+      const t = flat(v);
+      if (!t) return '';
+      const hit = EDU_STATUSES.find(s => s.key === t.replace(/ /g, '_') || flat(s.label) === t || flat(s.short) === t);
+      if (hit) return hit.key;
+      if (/semi/.test(t) || /kuliah/.test(t)) return 'semi_gapyear';
+      if (/gap/.test(t)) return /(kerja|work)/.test(t) && !/tidak/.test(t) ? 'gapyear_kerja' : 'gapyear';
+      if (/(^| )(12|xii)( |$)/.test(t)) return 'sma12';
+      return '';
+    },
+    /** Kebijakan yang sudah dirapikan: bawaan + pengaturan admin. */
+    absencePolicy: () => {
+      const raw = DB.getSettings().absencePolicy;
+      const p = raw && typeof raw === 'object' ? raw : {};
+      const lim = (v) => (v == null || v === '' || !Number.isFinite(Number(v)) || Number(v) < 0 ? null : Math.min(999, Math.floor(Number(v))));
+      const has = (o, k) => !!o && Object.prototype.hasOwnProperty.call(o, k);
+      const limits = {};
+      EDU_STATUSES.forEach(s => {
+        limits[s.key] = s.exempt ? null : (has(p.limits, s.key) ? lim(p.limits[s.key]) : ABSENCE_DEFAULT.limits[s.key]);
+      });
+      const statuses = Array.isArray(p.statuses) ? p.statuses.filter(k => ['alfa', 'izin', 'sakit'].includes(k)) : ABSENCE_DEFAULT.statuses;
+      return {
+        period: p.period === 'program' ? 'program' : 'month',
+        statuses: statuses.length ? statuses.slice() : ['alfa'],
+        limits,
+        unsetLimit: has(p, 'unsetLimit') ? lim(p.unsetLimit) : ABSENCE_DEFAULT.unsetLimit,
+        fineAmount: Math.max(0, Math.min(100000000, Math.round(Number(p.fineAmount) || 0))),
+        fineMode: p.fineMode === 'flat' ? 'flat' : 'per'
+      };
+    },
+    /** Kunci periode: 'YYYY-MM' (bulanan) atau 'program'. */
+    absencePeriodKey: (month) => (DB.absencePolicy().period === 'program' ? 'program'
+      : (/^\d{4}-\d{2}$/.test(String(month || '')) ? month : ymdOf(new Date()).slice(0, 7))),
+    absencePeriodLabel: (key) => {
+      if (key === 'program') return 'sepanjang program';
+      const [y, m] = String(key).split('-').map(Number);
+      return y && m ? new Date(y, m - 1, 1).toLocaleDateString('id-ID', { month: 'long', year: 'numeric' }) : String(key);
+    },
+    /**
+     * Status batas ketidakhadiran semua mentee (atau `ids`) untuk satu periode.
+     * Indeks presensi & sesi batal dibangun sekali agar ringan untuk ratusan mentee.
+     */
+    absenceReport: (month, ids) => {
+      const pol = DB.absencePolicy();
+      const key = DB.absencePeriodKey(month);
+      const label = DB.absencePeriodLabel(key);
+      const counted = new Set(pol.statuses);
+      const active = new Set(), cancelledAll = new Set();
+      getAll(KEYS.classPlans).forEach(p => (p.status === 'cancelled' ? cancelledAll : active).add(p.courseId + '|' + p.date));
+      const byUser = new Map();
+      getAll(KEYS.attendance).forEach(a => {
+        if (!counted.has(a.status)) return;
+        if (key !== 'program' && !String(a.date || '').startsWith(key)) return;
+        const ck = a.courseId + '|' + a.date;
+        if (cancelledAll.has(ck) && !active.has(ck)) return;
+        if (!byUser.has(a.userId)) byUser.set(a.userId, []);
+        byUser.get(a.userId).push(a);
+      });
+      const want = ids ? new Set(ids) : null;
+      return getAll(KEYS.users).filter(u => u.role === 'siswa' && (!want || want.has(u.id))).map(s => {
+        const meta = DB.eduStatusMeta(s.eduStatus);
+        const exempt = !!(meta && meta.exempt);
+        const limit = exempt ? null : (meta ? pol.limits[meta.key] : pol.unsetLimit);
+        const records = (byUser.get(s.id) || []).sort((a, b) => String(a.date).localeCompare(String(b.date)));
+        const count = records.length;
+        const over = limit == null ? 0 : Math.max(0, count - limit);
+        const fine = over > 0 && pol.fineAmount > 0 ? (pol.fineMode === 'flat' ? pol.fineAmount : pol.fineAmount * over) : 0;
+        return {
+          studentId: s.id, student: s, eduStatus: meta ? meta.key : '', eduLabel: meta ? meta.label : 'Belum diisi',
+          exempt, limit, count, over, exceeded: over > 0, atLimit: limit != null && limit > 0 && count === limit,
+          remaining: limit == null ? null : Math.max(0, limit - count), periodKey: key, periodLabel: label,
+          statuses: pol.statuses, fine, records
+        };
+      });
+    },
+    absenceStatusFor: (student, month) => {
+      const id = typeof student === 'string' ? student : student && student.id;
+      return id ? (DB.absenceReport(month, [id])[0] || null) : null;
+    },
+    /** Kalimat singkat untuk satu status, mis. "Alfa 4× dari batas 3× (Oktober 2026)". */
+    absenceText: (st) => {
+      if (!st) return '';
+      const what = st.statuses.map(k => DB.attStatusMeta(k).label).join('/');
+      if (st.exempt) return `${st.eduLabel}: tanpa batas ketidakhadiran`;
+      if (st.limit == null) return `${what} ${st.count}× (tanpa batas)`;
+      return `${what} ${st.count}× dari batas ${st.limit}× (${st.periodLabel})`;
+    },
+    /** Aturan yang berlaku untuk satu status pendidikan, dalam satu kalimat. */
+    absenceRuleText: (eduKey) => {
+      const pol = DB.absencePolicy();
+      const meta = DB.eduStatusMeta(eduKey);
+      if (meta && meta.exempt) return 'Tanpa batas ketidakhadiran dan tanpa sanksi.';
+      const limit = meta ? pol.limits[meta.key] : pol.unsetLimit;
+      if (limit == null) return meta ? 'Belum ada batas ketidakhadiran untuk status ini.' : 'Status belum diisi: ketidakhadiran tidak dibatasi.';
+      const what = pol.statuses.map(k => DB.attStatusMeta(k).label).join('/');
+      return `Batas ${limit}× ${what} ${pol.period === 'program' ? 'sepanjang program' : 'per bulan'}` +
+        (pol.fineAmount > 0 ? `; lewat batas dikenai denda ${Number(pol.fineAmount).toLocaleString('id-ID')} rupiah${pol.fineMode === 'per' ? ' per ketidakhadiran' : ''}.` : '.');
+    },
+    absenceFineId: (st) => 'fine_att_' + st.studentId + '_' + String(st.periodKey).replace(/[^0-9a-z]/gi, ''),
+    /**
+     * Buat/perbarui tagihan denda (lms_payments, jenis denda, status pending) untuk mentee
+     * yang melebihi batas. Id tetap per mentee & periode sehingga tidak pernah dobel;
+     * tagihan yang sudah lunas/dibatalkan tidak diubah.
+     */
+    issueAbsenceFine: (st) => {
+      if (!st || !st.exceeded || !(st.fine > 0)) return { skipped: true };
+      const id = DB.absenceFineId(st);
+      const note = `${st.count}× tidak hadir, batas ${st.limit}× • ${st.periodLabel}`;
+      const existing = findById(KEYS.payments, id);
+      if (existing) {
+        if (existing.status !== 'pending' || (Number(existing.amount) === st.fine && existing.note === note)) return { record: existing };
+        return { record: update(KEYS.payments, id, { amount: st.fine, note }), changed: true };
+      }
+      const rec = add(KEYS.payments, {
+        id, studentId: st.studentId, courseId: null, kind: 'denda', amount: st.fine, method: 'lainnya', status: 'pending',
+        fineReason: 'Melebihi batas ketidakhadiran', note, paidAt: Date.now(), createdAt: Date.now(), source: 'absence', periodKey: st.periodKey
+      });
+      DB.notifyStudentAndParents(st.studentId, {
+        type: 'keuangan', icon: '⚠️', title: 'Denda batas ketidakhadiran',
+        body: `${note}. Denda ${Number(st.fine).toLocaleString('id-ID')} rupiah menunggu pembayaran.`, link: 'keuangan'
+      }, { title: `Denda ketidakhadiran ${st.student ? st.student.name : 'anak Anda'}`, link: 'keuangan' });
+      return { record: rec, created: true };
+    },
+
     /* ===== Finance: Payments (pemasukan/SPP siswa) ===== */
     getPayments: () => getAll(KEYS.payments),
     getPayment: (id) => findById(KEYS.payments, id),
@@ -2721,21 +4071,84 @@
     getClassOptions: () => DB.getMainClasses(),
     setClassOptions: (list) => DB.setMainClasses(list),
 
-    /* ===== Feedback (Kritik & Saran) ===== */
-    getFeedbacks: () => {
-      try { return JSON.parse(localStorage.getItem('lms_feedbacks') || '[]'); } catch(e) { return []; }
+    /* ===== Feedback (Kritik & Saran) =====
+     * Tujuan: 'admin' (hanya admin), 'tutor' (hanya tutor penerima), 'umum' (semua pengguna).
+     * Pengirim selalu melihat miliknya. Data lama: 'kelas' = umum, 'individu' tanpa akun penerima = admin.
+     * Aturan yang sama ditegakkan server (api/_lib/rules.js → feedbackAudience). */
+    FEEDBACK_TARGETS: { admin: 'Admin / Manajemen', tutor: 'Tutor', umum: 'Umum' },
+    feedbackTarget: (fb) => {
+      const t = fb && fb.target;
+      if (t === 'tutor' && fb.recipientId) return 'tutor';
+      if (t === 'umum' || t === 'kelas') return 'umum';
+      return 'admin';
     },
-    addFeedback: (fb) => {
-      const list = JSON.parse(localStorage.getItem('lms_feedbacks') || '[]');
-      if (!fb.id) fb.id = uid('fb');
-      fb.createdAt = Date.now();
-      list.push(fb);
-      localStorage.setItem('lms_feedbacks', JSON.stringify(list));
-      return fb;
+    feedbackVisibleTo: (fb, user) => {
+      if (!fb || !user) return false;
+      if (fb.senderId && fb.senderId === user.id) return true;
+      const t = DB.feedbackTarget(fb);
+      if (t === 'umum') return true;
+      if (t === 'tutor') return fb.recipientId === user.id;
+      return user.role === 'admin';
     },
-    deleteFeedback: (id) => {
-      const list = JSON.parse(localStorage.getItem('lms_feedbacks') || '[]').filter(f => f.id !== id);
-      localStorage.setItem('lms_feedbacks', JSON.stringify(list));
+    /** Yang boleh membalas: tutor penerima, atau admin untuk masukan ke admin/umum. */
+    canReplyFeedback: (fb, user) => {
+      if (!fb || !user) return false;
+      return DB.feedbackTarget(fb) === 'tutor' ? fb.recipientId === user.id : user.role === 'admin';
+    },
+    canDeleteFeedback: (fb, user) => !!(fb && user) && (user.role === 'admin' || (fb.senderId && fb.senderId === user.id) ||
+      (DB.feedbackTarget(fb) === 'tutor' && fb.recipientId === user.id)),
+    /** Masukan yang boleh dilihat `user` (tanpa argumen: semua data lokal). */
+    getFeedbacks: (user) => {
+      const all = load('lms_feedbacks', []);
+      const list = Array.isArray(all) ? all.filter(f => f && f.id) : [];
+      return user ? list.filter(f => DB.feedbackVisibleTo(f, user)) : list;
+    },
+    /** Tutor yang dapat dipilih sebagai penerima (akun aktif, bukan diri sendiri). */
+    feedbackRecipients: (user) => getAll(KEYS.users)
+      .filter(u => u.role === 'guru' && u.id !== (user && user.id) && u.status !== 'Dikeluarkan')
+      .sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'id')),
+    addFeedback: (user, input) => {
+      if (!user) return { error: 'Sesi berakhir. Silakan masuk lagi.' };
+      const message = String((input && input.message) || '').trim();
+      if (message.length < 3) return { error: 'Pesan minimal 3 karakter.' };
+      if (message.length > 2000) return { error: 'Pesan maksimal 2.000 karakter.' };
+      const target = Object.prototype.hasOwnProperty.call(DB.FEEDBACK_TARGETS, input.target) ? input.target : 'admin';
+      const rec = { id: uid('fb'), senderId: user.id, target, message, anonymous: !!input.anonymous, createdAt: Date.now() };
+      if (target === 'tutor') {
+        const r = DB.feedbackRecipients(user).find(u => u.id === input.recipientId);
+        if (!r) return { error: 'Pilih tutor penerima dari daftar akun.' };
+        rec.recipientId = r.id;
+      }
+      const list = DB.getFeedbacks();
+      list.push(rec);
+      save('lms_feedbacks', list);
+      const who = rec.anonymous ? 'Pengirim anonim' : (user.name || 'Pengguna');
+      const payload = { type: 'feedback', icon: '💬', title: 'Kritik & saran baru', body: who + ': ' + message.slice(0, 120), link: 'feedback' };
+      if (target === 'tutor') DB.notifyUsers([rec.recipientId], payload);
+      else if (target === 'admin') DB.notifyUsers(getAll(KEYS.users).filter(u => u.role === 'admin' && u.id !== user.id).map(u => u.id), payload);
+      return { record: rec };
+    },
+    /** Balas (atau hapus balasan bila teks kosong). */
+    replyFeedback: (user, id, text) => {
+      const list = DB.getFeedbacks();
+      const fb = list.find(f => f.id === id);
+      if (!fb || !DB.canReplyFeedback(fb, user)) return { error: 'Anda tidak dapat membalas masukan ini.' };
+      const t = String(text || '').trim();
+      if (t.length > 2000) return { error: 'Balasan maksimal 2.000 karakter.' };
+      if (t) fb.reply = { text: t, by: user.id, at: Date.now() };
+      else delete fb.reply;
+      save('lms_feedbacks', list);
+      if (t && fb.senderId && fb.senderId !== user.id) {
+        DB.addNotification({ userId: fb.senderId, type: 'feedback', icon: '💬', title: 'Kritik & saran Anda dibalas', body: t.slice(0, 120), link: 'feedback' });
+      }
+      return { record: fb };
+    },
+    deleteFeedback: (user, id) => {
+      const list = DB.getFeedbacks();
+      const fb = list.find(f => f.id === id);
+      if (!fb || !DB.canDeleteFeedback(fb, user)) return false;
+      save('lms_feedbacks', list.filter(f => f.id !== id));
+      return true;
     },
 
     /* ===== Announcements (Pengumuman) ===== */
@@ -3235,10 +4648,18 @@
     getActivityLog: () => load('lms_activity_log', []).slice().sort((a, b) => b.at - a.at),
 
     /* ===== Notifications (pusat notifikasi lintas peran) ===== */
-    getNotifications: (userId) => getAll(KEYS.notifications)
-      .filter(n => n.userId === userId)
-      .sort((a, b) => b.createdAt - a.createdAt),
-    getUnreadCount: (userId) => getAll(KEYS.notifications).filter(n => n.userId === userId && !n.read).length,
+    // showAt (opsional): notifikasi terjadwal baru tampil sejak waktu itu (mis. tryout yang terbit terjadwal).
+    // tryoutId (opsional): notifikasi tryout untuk mentee hanya tampil selama tryout itu terbit untuknya.
+    getNotifications: (userId) => {
+      const now = Date.now();
+      return getAll(KEYS.notifications)
+        .filter(n => n.userId === userId && notifShown(n, now))
+        .sort((a, b) => (Number(b.showAt) || b.createdAt) - (Number(a.showAt) || a.createdAt));
+    },
+    getUnreadCount: (userId) => {
+      const now = Date.now();
+      return getAll(KEYS.notifications).filter(n => n.userId === userId && !n.read && notifShown(n, now)).length;
+    },
     addNotification: (n) => add(KEYS.notifications, Object.assign({ read: false, createdAt: Date.now() }, n)),
     /** Kirim satu notifikasi ke banyak user sekaligus. */
     notifyUsers: (userIds, payload) => {
@@ -3260,11 +4681,14 @@
     },
     markNotificationRead: (id) => update(KEYS.notifications, id, { read: true }),
     markAllNotificationsRead: (userId) => {
-      const list = getAll(KEYS.notifications).map(n => (n.userId === userId ? Object.assign({}, n, { read: true }) : n));
+      const now = Date.now();
+      const list = getAll(KEYS.notifications).map(n => (n.userId === userId && notifShown(n, now) ? Object.assign({}, n, { read: true }) : n));
       setAll(KEYS.notifications, list);
     },
+    // Notifikasi terjadwal yang belum tampil tidak ikut terhapus.
     clearNotifications: (userId) => {
-      setAll(KEYS.notifications, getAll(KEYS.notifications).filter(n => n.userId !== userId));
+      const now = Date.now();
+      setAll(KEYS.notifications, getAll(KEYS.notifications).filter(n => n.userId !== userId || Number(n.showAt) > now));
     },
 
     /* =====================================================================
@@ -3287,6 +4711,78 @@
       const st = DB.getSettings();
       if (st.streakTimezoneMode === 'user' && user && DB.TZ_OFFSETS[user.timezone] != null) return user.timezone;
       return DB.TZ_OFFSETS[st.lmsTimezone] != null ? st.lmsTimezone : 'WIB';
+    },
+
+    /* ---------- Status program gamifikasi (Streak + Arena Belajar + Game Battle) ----------
+     * live      → mentee dapat bermain & menyalakan streak.
+     * paused    → semua dikunci (pembaruan/perbaikan); pesan gamiPauseNote ditampilkan.
+     * scheduled → terkunci sampai gamiLaunchAt, lalu otomatis berjalan (tanpa perlu admin membuka LMS).
+     * Server menegakkan aturan yang sama (api/_lib/rules.js → gamiProblem). */
+    GAMI_SCOPES,
+    gamiState: (nowTs) => {
+      const st = DB.getSettings();
+      const now = nowTs || Date.now();
+      const launchAt = Number(st.gamiLaunchAt) || 0;
+      let status = ['live', 'paused', 'scheduled'].includes(st.gamiStatus) ? st.gamiStatus : (st.streakEnabled === false ? 'paused' : 'live');
+      const due = status === 'scheduled' && launchAt > 0 && now >= launchAt;
+      if (due) status = 'live';
+      return {
+        status, live: status === 'live', launchAt: status === 'scheduled' ? launchAt : 0,
+        startedAt: due ? launchAt : ((Number(st.gamiLaunchedAt) || 0) <= now ? (Number(st.gamiLaunchedAt) || 0) : 0),
+        note: String(st.gamiPauseNote || '').slice(0, 300), resetAt: DB.gamiResetMap()
+      };
+    },
+    gamiLive: () => DB.gamiState().live,
+    /** Batas awal hitungan per cakupan { streak, arena, games, belajar } (ms; 0 = belum pernah direset). */
+    gamiResetMap: () => {
+      const r = DB.getSettings().gamiResetAt;
+      const out = {};
+      Object.keys(GAMI_SCOPES).forEach(k => { out[k] = r && typeof r === 'object' ? Math.max(0, Number(r[k]) || 0) : 0; });
+      return out;
+    },
+    /**
+     * Ubah status program (admin). opts: { note, launchAt, programStartToday }.
+     * Peluncuran juga dapat memulai ulang hitungan masa program dari hari ini.
+     */
+    setGamiStatus: (status, opts, actor) => {
+      if (!actor || actor.role !== 'admin') throw new Error('Hanya admin yang dapat mengatur program gamifikasi.');
+      const o = opts || {};
+      if (!['live', 'paused', 'scheduled'].includes(status)) throw new Error('Status tidak dikenal.');
+      const launchAt = status === 'scheduled' ? Number(o.launchAt) : 0;
+      if (status === 'scheduled' && !(launchAt > Date.now() + 60000)) throw new Error('Waktu peluncuran harus setelah sekarang.');
+      DB.setSetting('gamiStatus', status);
+      DB.setSetting('gamiLaunchAt', launchAt);
+      if (status !== 'live') DB.setSetting('gamiPauseNote', String(o.note || '').replace(/[<>]/g, '').trim().slice(0, 300));
+      if (status === 'live') DB.setSetting('gamiLaunchedAt', Date.now());
+      if (status === 'scheduled') DB.setSetting('gamiLaunchedAt', launchAt);
+      if (o.programStartToday) DB.setSetting('streakProgramStart', DB.ymdInTz(status === 'scheduled' ? launchAt : Date.now(), DB.getSettings().lmsTimezone || 'WIB'));
+      DB.logActivity('gami.' + status, status === 'live' ? 'Meluncurkan Streak, Arena Belajar & Game Battle'
+        : status === 'paused' ? 'Menjeda Streak, Arena Belajar & Game Battle' : `Menjadwalkan peluncuran gamifikasi ${new Date(launchAt).toISOString()}`, null);
+      return DB.gamiState();
+    },
+    /** Jumlah data progres mentee per cakupan reset (pratinjau sebelum menghapus). */
+    gamiProgressCounts: () => {
+      const out = {};
+      Object.keys(GAMI_SCOPES).forEach(k => { out[k] = GAMI_SCOPES[k].keys.reduce((n, key) => n + load(key, []).length, 0); });
+      return out;
+    },
+    /**
+     * Reset progres mentee (mode lokal; mode server memakai aksi gami_reset yang menghapus di server
+     * dalam satu transaksi). Batas hitungan baru (gamiResetAt) membuat aktivitas lama — termasuk
+     * tugas/CBT/kehadiran turunan — tidak lagi menyalakan streak.
+     */
+    gamiResetLocal: (scopes, actor) => {
+      if (!actor || actor.role !== 'admin') throw new Error('Hanya admin yang dapat mereset progres.');
+      const pick = (scopes || []).filter(s => GAMI_SCOPES[s]);
+      if (!pick.length) throw new Error('Pilih minimal satu bagian yang direset.');
+      let removed = 0;
+      pick.forEach(s => GAMI_SCOPES[s].keys.forEach(key => { removed += load(key, []).length; save(key, []); }));
+      const now = Date.now();
+      const map = DB.gamiResetMap();
+      pick.forEach(k => { map[k] = now; });
+      DB.setSetting('gamiResetAt', map);
+      DB.logActivity('gami.reset', `Mereset progres mentee: ${pick.map(s => GAMI_SCOPES[s].label).join(', ')} (${removed} data)`, null);
+      return { removed, resetAt: now };
     },
 
     /* ---------- Pencatatan aktivitas belajar ---------- */
@@ -3329,9 +4825,9 @@
       if (!actor || actor.id !== userId) throw new Error('Aktivitas hanya dapat dicatat oleh pemilik akun.');
       const user = findById(KEYS.users, userId);
       if (!user || user.role !== 'siswa') throw new Error('Streak belajar hanya berlaku untuk mentee.');
-      if (DB.getSettings().streakEnabled === false) throw new Error('Fitur streak sedang dinonaktifkan admin.');
+      if (!DB.gamiLive()) throw new Error('Streak, Arena Belajar & Game Battle sedang dijeda admin.');
       const def = LEARNING_TYPES[type];
-      if (!def || def.derived) throw new Error('Jenis aktivitas tidak dapat dicatat manual.');
+      if (!def || def.derived || def.retired) throw new Error('Jenis aktivitas tidak dapat dicatat manual.');
       const p = payload || {};
       const now = Date.now();
       let refId = '';
@@ -3348,7 +4844,7 @@
         const total = Math.max(0, Math.floor(Number(p.total) || 0));
         const correct = Math.max(0, Math.min(answered, Math.floor(Number(p.correct) || 0)));
         if (def.minAnswered && answered < def.minAnswered) throw new Error(`Jawab minimal ${def.minAnswered} soal.`);
-        if ((type === 'miniquiz' || type === 'reading') && (total < 1 || answered < total)) throw new Error('Semua soal harus dijawab.');
+        if (type === 'reading' && (total < 1 || answered < total)) throw new Error('Semua soal harus dijawab.');
         if (answered > total && total) throw new Error('Data jawaban tidak valid.');
         if (type === 'games') {
           const score = Math.floor(Number(p.score) || 0);
@@ -3362,19 +4858,18 @@
       }
       return appendLearning(user, type, refId, meta, now);
     },
-    /** Status "sudah dibaca" materi kelas / pelajaran course (dari log sah). */
-    learnedRefs: (userId, type) => new Set(DB.getLearningLog(userId).filter(e => e.type === type).map(e => e.refId)),
-    /** Periksa rantai hash; catatan yang diubah/disisipkan ditandai tidak sah. */
+    /**
+     * Periksa setiap catatan: isinya harus cocok dengan sidiknya (catatan yang diubah tangan
+     * ditandai tidak sah). Urutan & mata rantai `prev` tidak lagi diwajibkan: dua perangkat yang
+     * mencatat bersamaan saat luring dulu memutus rantai sehingga hari streak sah ikut hilang.
+     * Pemalsuan dicegah di server (jenis, waktu, hari, dan XP divalidasi — rules.learningLogProblem).
+     */
     verifyLearningLog: (userId) => {
       const out = new Map();
-      let prev = 'GENESIS';
-      DB.getLearningLog(userId).forEach(e => {
-        const ok = e.prev === prev && chainHash(e) === e.h;
-        out.set(e.id, ok);
-        prev = e.h;
-      });
+      DB.getLearningLog(userId).forEach(e => out.set(e.id, chainHash(e) === e.h));
       return out;
     },
+
     /** Aktivitas turunan dari tabel resmi (tidak dapat dicatat dari klien). */
     derivedLearning: (userId) => {
       const user = findById(KEYS.users, userId);
@@ -3409,6 +4904,270 @@
       const list = load('lms_streak_grants', []); list.push(rec); save('lms_streak_grants', list);
       DB.logActivity('streak.freeze', `Memberi ${n} Streak Freeze kepada "${u.name}"`, userId);
       return rec;
+    },
+
+    /* =====================================================================
+     * Riwayat jawaban soal per mentee (Game Battle & Arena Belajar)
+     * ---------------------------------------------------------------------
+     * Satu record per mentee (lms_q_history, idField userId):
+     *   items[ref] = [benar(1|0), jumlahDijawab, waktuTerakhir(detik)]
+     *   cycles[cakupan] = jumlah putaran yang sudah diulang
+     * ref = 'b:<id soal Bank Soal>' atau 'g:<id Soal Game>'.
+     * Aturan: soal yang terakhir dijawab BENAR tidak ditampilkan lagi; soal yang
+     * salah tetap muncul (diprioritaskan); bila semua soal suatu cakupan sudah
+     * dikuasai, cakupan itu diulang dari awal (putaran baru).
+     * ===================================================================*/
+    qHistory: (userId) => {
+      const rec = getAll(KEYS.qHistory).find(r => r.userId === userId);
+      return rec ? { userId, items: Object.assign({}, rec.items || {}), cycles: Object.assign({}, rec.cycles || {}) }
+        : { userId, items: {}, cycles: {} };
+    },
+    /** 'fresh' (belum pernah) | 'review' (terakhir salah) | 'mastered' (terakhir benar). */
+    qhState: (hist, ref) => {
+      const it = hist && hist.items ? hist.items[ref] : null;
+      if (!Array.isArray(it)) return 'fresh';
+      return it[0] === 1 ? 'mastered' : 'review';
+    },
+    qhStats: (userId, refs, scopeKey) => {
+      const h = DB.qHistory(userId);
+      const out = { total: 0, fresh: 0, review: 0, mastered: 0, cycle: (Number(h.cycles[scopeKey]) || 0) + 1 };
+      [...new Set(refs || [])].forEach(r => { out.total++; out[DB.qhState(h, r)]++; });
+      return out;
+    },
+    /** Ref yang masih boleh tampil (belum dikuasai). */
+    qhEligible: (userId, refs) => {
+      const h = DB.qHistory(userId);
+      return (refs || []).filter(r => DB.qhState(h, r) !== 'mastered');
+    },
+    /** Putaran baru: tanda "dikuasai" pada ref cakupan ini dihapus. Mengembalikan nomor putaran baru. */
+    qhReset: (userId, refs, scopeKey) => {
+      const actor = sessionActor();
+      if (!actor || actor.id !== userId || actor.role !== 'siswa') return 1;
+      const h = DB.qHistory(userId);
+      (refs || []).forEach(r => { if (Array.isArray(h.items[r]) && h.items[r][0] === 1) delete h.items[r]; });
+      const k = String(scopeKey || 'semua').slice(0, 120);
+      h.cycles[k] = Math.min(9999, (Number(h.cycles[k]) || 0) + 1);
+      DB._qhSave(h);
+      return h.cycles[k] + 1;
+    },
+    /**
+     * Urutkan ref untuk satu sesi: soal yang pernah salah (paling lama dulu) diselipkan
+     * di antara soal baru. Soal yang sudah dikuasai tidak dipakai selama masih ada soal
+     * lain; bila sisa soal kurang dari `need`, kekurangannya diisi soal dikuasai yang paling
+     * lama dijawab. Bila semua sudah dikuasai, putaran baru dimulai dari semua soal.
+     * @returns {{ refs: string[], reset: boolean, cycle: number }}
+     */
+    qhOrder: (userId, refs, need, scopeKey) => {
+      const all = [...new Set(refs || [])];
+      let h = DB.qHistory(userId);
+      const shuffled = (a) => { const x = a.slice(); for (let i = x.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [x[i], x[j]] = [x[j], x[i]]; } return x; };
+      let reset = false;
+      let cycle = (Number(h.cycles[scopeKey]) || 0) + 1;
+      if (all.length && all.every(r => DB.qhState(h, r) === 'mastered')) {
+        cycle = DB.qhReset(userId, all, scopeKey);
+        h = DB.qHistory(userId);
+        reset = true;
+      }
+      const review = all.filter(r => DB.qhState(h, r) === 'review').sort((a, b) => (h.items[a][2] || 0) - (h.items[b][2] || 0));
+      const fresh = shuffled(all.filter(r => DB.qhState(h, r) === 'fresh'));
+      const short = Math.max(0, Math.min(need || 1, all.length) - review.length - fresh.length);
+      const rest = short ? all.filter(r => DB.qhState(h, r) === 'mastered').sort((a, b) => (h.items[a][2] || 0) - (h.items[b][2] || 0)).slice(0, short) : [];
+      // Selang-seling: hingga ±40% kursi awal diisi soal yang pernah salah, berganti dengan soal baru.
+      const out = [];
+      const slots = review.length ? Math.min(review.length, Math.max(1, Math.round((need || all.length) * 0.4))) : 0;
+      let ri = 0, fi = 0;
+      while (ri < review.length || fi < fresh.length) {
+        if (ri < slots && (out.length % 2 === 0 || fi >= fresh.length)) out.push(review[ri++]);
+        else if (fi < fresh.length) out.push(fresh[fi++]);
+        else out.push(review[ri++]);
+      }
+      return { refs: out.concat(rest), reset, cycle };
+    },
+    /** Catat hasil satu sesi: [{ ref, ok }]. Hanya mentee yang sedang masuk, untuk dirinya sendiri. */
+    qhRecord: (userId, results) => {
+      const actor = sessionActor();
+      if (!actor || actor.id !== userId || actor.role !== 'siswa') return null;
+      const list = (results || []).filter(x => x && typeof x.ref === 'string' && /^[bg]:/.test(x.ref) && x.ref.length <= 120);
+      if (!list.length) return null;
+      const h = DB.qHistory(userId);
+      const at = Math.floor(Date.now() / 1000);
+      list.forEach(x => {
+        const prev = Array.isArray(h.items[x.ref]) ? h.items[x.ref] : [0, 0, 0];
+        h.items[x.ref] = [x.ok ? 1 : 0, Math.min(99999, (Number(prev[1]) || 0) + 1), at];
+      });
+      DB._qhSave(h);
+      return h;
+    },
+    _qhSave: (h) => {
+      // Batas ukuran: soal paling lama yang sudah dikuasai dibuang lebih dulu.
+      const keys = Object.keys(h.items);
+      if (keys.length > QH_MAX) {
+        keys.sort((a, b) => (h.items[b][0] - h.items[a][0]) || ((h.items[a][2] || 0) - (h.items[b][2] || 0)))
+          .slice(0, keys.length - QH_MAX).forEach(k => { delete h.items[k]; });
+      }
+      const list = getAll(KEYS.qHistory).filter(r => r.userId !== h.userId);
+      list.push({ id: h.userId, userId: h.userId, items: h.items, cycles: h.cycles, updatedAt: Date.now() });
+      setAll(KEYS.qHistory, list);
+    },
+
+    /* =====================================================================
+     * Pemakaian soal di ujian & tryout (keterangan "dipakai N×")
+     * Remedial tidak dihitung (salinan ujian induk). opts.exclude: id CBT yang sedang disunting.
+     * ===================================================================*/
+    questionUsage: (opts) => {
+      const ex = opts && opts.exclude;
+      const map = new Map();
+      getAll(KEYS.cbts).forEach(c => {
+        if (c.remedialOf || c.id === ex) return;
+        const ids = new Set(DB.cbtQuestionIds(c).concat(Array.isArray(c.sections) ? c.sections.flatMap(s => s.questionIds || []) : []));
+        const tryout = c.kind === 'tryout';
+        ids.forEach(id => {
+          const u = map.get(id) || { n: 0, tryout: 0, exam: 0, last: 0, titles: [] };
+          u.n++; if (tryout) u.tryout++; else u.exam++;
+          u.last = Math.max(u.last, Number(c.startAt) || Number(c.createdAt) || 0);
+          if (u.titles.length < 4) u.titles.push(String(c.title || '').slice(0, 60));
+          map.set(id, u);
+        });
+      });
+      return map;
+    },
+
+    /* =====================================================================
+     * Profil kelemahan mentee (Mode Adaptif Arena)
+     * Sumber utama: hasil tryout/ujian (sectionScores + jawaban per materi), bobot
+     * terbaru lebih besar. Bila belum ada tryout, dipakai riwayat latihan & game.
+     * ===================================================================*/
+    studentWeakness: (studentId) => {
+      const attempts = getAll(KEYS.cbtAttempts).filter(a => a.studentId === studentId && a.submittedAt)
+        .sort((a, b) => b.submittedAt - a.submittedAt).slice(0, 10);
+      const sub = new Map(), top = new Map();
+      const add = (m, key, base, c, t, w) => {
+        const r = m.get(key) || Object.assign({ c: 0, t: 0, w: 0, n: 0 }, base);
+        r.c += c * w; r.t += t * w; r.w += w; r.n++;
+        m.set(key, r);
+      };
+      const grade = global.Exam && Exam.gradeQuestion;
+      attempts.forEach((a, i) => {
+        const w = 1 / (1 + i * 0.35);
+        const cbt = findById(KEYS.cbts, a.cbtId);
+        const secs = Array.isArray(a.sectionScores) ? a.sectionScores : [];
+        secs.forEach(s => { if (s && s.subtest && Number(s.total) > 0) add(sub, s.subtest, { name: s.subtest }, Number(s.correct) || 0, Number(s.total), w); });
+        if (!cbt || !grade) return;
+        DB.attemptQuestionIds(cbt, a).forEach(qid => {
+          const q = findById(KEYS.questions, qid);
+          if (!q) return;
+          const g = grade(q, (a.answers || {})[qid]);
+          if (!g.auto) return;
+          if (!secs.length) add(sub, q.subject, { name: q.subject }, g.correct ? 1 : 0, 1, w);
+          if (q.topicId) add(top, q.topicId + '|' + (q.subtopicId || ''), { subtest: q.subject, topicId: q.topicId, subtopicId: q.subtopicId || null }, g.correct ? 1 : 0, 1, w);
+        });
+      });
+      let source = attempts.length && sub.size ? 'tryout' : 'none';
+      if (source === 'none') {
+        // Cadangan: riwayat jawaban latihan & game dari Bank Soal.
+        const h = DB.qHistory(studentId);
+        Object.keys(h.items).forEach(ref => {
+          if (ref.slice(0, 2) !== 'b:') return;
+          const q = findById(KEYS.questions, ref.slice(2));
+          if (!q || !q.subject) return;
+          const ok = h.items[ref][0] === 1 ? 1 : 0;
+          add(sub, q.subject, { name: q.subject }, ok, 1, 1);
+          if (q.topicId) add(top, q.topicId + '|' + (q.subtopicId || ''), { subtest: q.subject, topicId: q.topicId, subtopicId: q.subtopicId || null }, ok, 1, 1);
+        });
+        if (sub.size) source = 'latihan';
+      }
+      const pct = (r) => (r.t ? Math.round(r.c / r.t * 1000) / 10 : null);
+      const subtests = [...sub.values()].filter(r => DB.SUBTEST_NAMES.includes(r.name))
+        .map(r => ({ name: r.name, pct: pct(r), samples: r.n, weight: Math.round(r.t * 10) / 10 }))
+        .sort((a, b) => a.pct - b.pct || subtestOrder(a.name) - subtestOrder(b.name));
+      const topics = [...top.values()].filter(r => r.t >= 1)
+        .map(r => ({ subtest: r.subtest, topicId: r.topicId, subtopicId: r.subtopicId, pct: pct(r), samples: r.n }))
+        .sort((a, b) => a.pct - b.pct);
+      return { source, attempts: attempts.length, subtests, topics, weakest: subtests[0] || null };
+    },
+
+    /* =====================================================================
+     * Kosakata: Kata Baku (kb) & Vocab Bahasa Inggris (en)
+     * ---------------------------------------------------------------------
+     * Kosakata bawaan ada di js/vocab-data.js; tambahan admin/tutor di
+     * lms_vocab_items. Progres per mentee di lms_vocab_progress:
+     *   decks[kb|en].items[id] = [status, hariJatuhTempo, ulangan, lupa, waktu(detik)]
+     *   status 1 = lupa (ulang besok), 2 = ragu (ulang 2 hari lagi), 3 = ingat (selesai)
+     *   decks[..].round = putaran; semua kosakata "ingat" → putaran baru dari awal.
+     * ===================================================================*/
+    VOCAB_GRADES: { lupa: { st: 1, days: 1, label: 'Lupa', hint: 'ulang besok' }, ragu: { st: 2, days: 2, label: 'Ragu', hint: 'ulang 2 hari lagi' }, ingat: { st: 3, days: 0, label: 'Ingat', hint: 'tidak diulang sampai semua selesai' } },
+    vocabDayIndex: (ts, user) => {
+      const ymd = DB.ymdInTz(ts == null ? Date.now() : ts, DB.streakTzFor(user || sessionActor() || {}));
+      return Math.floor(Date.parse(ymd + 'T00:00:00Z') / 86400000);
+    },
+    getVocabItems: (kind) => getAll(KEYS.vocabItems).filter(v => !kind || v.kind === kind),
+    saveVocabItem: (item, actor) => {
+      if (!actor || (actor.role !== 'admin' && actor.role !== 'guru')) throw new Error('Hanya admin/tutor yang dapat mengelola kosakata.');
+      const clean = (v, n) => String(v == null ? '' : v).replace(/[<>]/g, '').replace(/\s+/g, ' ').trim().slice(0, n);
+      const list = (v, n, each) => (Array.isArray(v) ? v : String(v || '').split(/[,;]/)).map(x => clean(x, each)).filter(Boolean).slice(0, n);
+      const kind = item.kind === 'en' ? 'en' : 'kb';
+      const out = { id: item.id || uid('voc'), kind, active: item.active !== false, tag: clean(item.tag, 40), updatedAt: Date.now(), updatedBy: actor.id };
+      if (kind === 'kb') {
+        Object.assign(out, { baku: clean(item.baku, 60), salah: list(item.salah, 4, 60), contoh: clean(item.contoh, 300), ket: clean(item.ket, 240) });
+        if (out.baku.length < 2 || !out.salah.length) throw new Error('Isi kata baku dan minimal satu bentuk tidak baku.');
+        if (out.salah.some(s => s.toLowerCase() === out.baku.toLowerCase())) throw new Error('Bentuk tidak baku tidak boleh sama dengan kata baku.');
+      } else {
+        Object.assign(out, { word: clean(item.word, 60), pos: clean(item.pos, 20), arti: clean(item.arti, 140), def: clean(item.def, 200),
+          contoh: clean(item.contoh, 300), contohId: clean(item.contohId, 300), sin: list(item.sin, 5, 40) });
+        if (out.word.length < 2 || out.arti.length < 2 || out.contoh.length < 5) throw new Error('Isi kata, arti, dan contoh kalimat.');
+      }
+      if (out.contoh.length < 5) throw new Error('Contoh kalimat minimal 5 karakter.');
+      const all = getAll(KEYS.vocabItems);
+      const i = all.findIndex(v => v.id === out.id);
+      if (i >= 0) { out.createdAt = all[i].createdAt; out.createdBy = all[i].createdBy; all[i] = out; }
+      else { out.createdAt = Date.now(); out.createdBy = actor.id; all.push(out); }
+      setAll(KEYS.vocabItems, all);
+      return out;
+    },
+    deleteVocabItem: (id, actor) => {
+      if (!actor || (actor.role !== 'admin' && actor.role !== 'guru')) throw new Error('Hanya admin/tutor yang dapat mengelola kosakata.');
+      remove(KEYS.vocabItems, id);
+    },
+    vocabProgress: (userId) => {
+      const rec = getAll(KEYS.vocabProgress).find(r => r.userId === userId);
+      const deck = (d) => ({ items: Object.assign({}, (d && d.items) || {}), round: Math.max(1, Number(d && d.round) || 1),
+        days: Object.assign({}, (d && d.days) || {}), correct: Number(d && d.correct) || 0, answered: Number(d && d.answered) || 0 });
+      return { userId, decks: { kb: deck(rec && rec.decks && rec.decks.kb), en: deck(rec && rec.decks && rec.decks.en) } };
+    },
+    /** Nilai kartu: grade lupa|ragu|ingat. opts.correct (kata baku: pilihan benar?). */
+    vocabGrade: (userId, kind, itemId, grade, opts) => {
+      const actor = sessionActor();
+      if (!actor || actor.id !== userId || actor.role !== 'siswa') throw new Error('Progres kosakata hanya untuk akun mentee yang sedang masuk.');
+      const g = DB.VOCAB_GRADES[grade];
+      if (!g || (kind !== 'kb' && kind !== 'en') || typeof itemId !== 'string' || !itemId || itemId.length > 80) throw new Error('Penilaian kartu tidak valid.');
+      const p = DB.vocabProgress(userId);
+      const d = p.decks[kind];
+      const today = DB.vocabDayIndex(null, actor);
+      const prev = Array.isArray(d.items[itemId]) ? d.items[itemId] : [0, today, 0, 0, 0];
+      d.items[itemId] = [g.st, today + g.days, Math.min(9999, (Number(prev[2]) || 0) + 1), Math.min(9999, (Number(prev[3]) || 0) + (g.st === 1 ? 1 : 0)), Math.floor(Date.now() / 1000)];
+      d.days[today] = Math.min(9999, (Number(d.days[today]) || 0) + 1);
+      // Simpan 120 hari terakhir saja untuk grafik aktivitas.
+      Object.keys(d.days).forEach(k => { if (Number(k) < today - 120) delete d.days[k]; });
+      if (opts && typeof opts.correct === 'boolean') { d.answered++; if (opts.correct) d.correct++; }
+      DB._vpSave(p);
+      return d.items[itemId];
+    },
+    /** Semua kosakata aktif sudah "ingat" → mulai putaran baru (riwayat ulangan tetap). */
+    vocabNewRound: (userId, kind, activeIds) => {
+      const actor = sessionActor();
+      if (!actor || actor.id !== userId || actor.role !== 'siswa') return null;
+      const p = DB.vocabProgress(userId);
+      const d = p.decks[kind];
+      const today = DB.vocabDayIndex(null, actor);
+      (activeIds || []).forEach(id => { const it = d.items[id]; if (Array.isArray(it)) d.items[id] = [0, today, it[2], it[3], it[4]]; });
+      d.round = Math.min(999, d.round + 1);
+      DB._vpSave(p);
+      return d.round;
+    },
+    _vpSave: (p) => {
+      const list = getAll(KEYS.vocabProgress).filter(r => r.userId !== p.userId);
+      list.push({ id: p.userId, userId: p.userId, decks: p.decks, updatedAt: Date.now() });
+      setAll(KEYS.vocabProgress, list);
     },
 
     /* ---------- Visibilitas konten (aktif/nonaktif & siswa baru) ---------- */
@@ -3476,7 +5235,7 @@
       if (!DB.canToggleContent(kind, rec, actor)) throw new Error('Anda tidak berhak mengubah status konten ini.');
       const now = Date.now();
       const out = update(key, id, { active: true, reactivatedAt: now, activeChangedAt: now, activeChangedBy: actor.id });
-      DB.logActivity('content.reactivate', `Mengaktifkan ulang ${kind} "${rec.title || id}" untuk siswa baru`, id);
+      DB.logActivity('content.reactivate', `Mengaktifkan ulang ${kind} "${rec.title || id}" untuk mentee baru`, id);
       const course = rec.courseId ? findById(KEYS.courses, rec.courseId) : null;
       if (course && ['assignment', 'cbt', 'material', 'module'].includes(kind)) {
         DB.notifyUsers(getAll(KEYS.enrollments).filter(e => e.courseId === course.id).map(e => e.studentId), {
@@ -3486,8 +5245,31 @@
       return out;
     },
 
-    /* ---------- Ayat harian ---------- */
+    /* ---------- Ayat harian ----------
+     * Ayat efektif = 500 ayat bawaan (js/verses-data.js) + ayat tambahan admin (lms_verses).
+     * Menyunting/menonaktifkan ayat bawaan menyimpan catatan ber-id sama di lms_verses
+     * (menimpa bawaan). Ayat tanpa tanggal dirotasi berurutan: setiap ayat tampil satu kali
+     * per putaran, lalu putaran baru dimulai dari awal. */
     getVerses: () => load('lms_verses', []),
+    allVerses: () => {
+      const recs = load('lms_verses', []);
+      const keyOf = (v) => v.religion + '|' + String(v.reference || '').toLowerCase().replace(/\s+/g, ' ').trim();
+      const byId = new Map(recs.map(v => [v.id, v]));
+      const recKeys = new Set(recs.filter(v => !v.builtin).map(keyOf));
+      const pack = (global.VersesData && VersesData.list) || [];
+      const order = new Map();
+      const out = [];
+      pack.forEach((b, i) => {
+        order.set(keyOf(b), i);
+        const own = byId.get(b.id);
+        if (own) { out.push(Object.assign({}, b, own, { builtin: true, edited: true })); return; }
+        if (recKeys.has(keyOf(b))) return;                       // salinan lama dari data awal
+        out.push(Object.assign({ active: true, reviewed: false, date: '', createdAt: 0 }, b));
+      });
+      recs.filter(v => !pack.some(b => b.id === v.id)).forEach(v => out.push(Object.assign({ builtin: false }, v)));
+      out.forEach(v => { const o = order.get(keyOf(v)); v._order = o != null ? o : 100000 + (Number(v.createdAt) || 0) / 1e13; });
+      return out;
+    },
     saveVerse: (rec, actor) => {
       if (!actor || actor.role !== 'admin') throw new Error('Hanya admin yang dapat mengelola ayat.');
       const religion = String(rec.religion || '');
@@ -3501,77 +5283,116 @@
       const list = load('lms_verses', []);
       const clean = { religion, text, reference, source: String(rec.source || '').trim().slice(0, 120),
         active: rec.active !== false, reviewed: !!rec.reviewed, date, updatedAt: Date.now() };
+      const builtin = rec.id && ((global.VersesData && VersesData.list) || []).find(b => b.id === rec.id);
       let out;
-      if (rec.id) {
-        const i = list.findIndex(v => v.id === rec.id);
-        if (i < 0) throw new Error('Ayat tidak ditemukan.');
-        out = list[i] = Object.assign({}, list[i], clean);
-      } else {
-        out = Object.assign({ id: uid('verse'), createdAt: Date.now() }, clean);
-        list.push(out);
-      }
+      const i = rec.id ? list.findIndex(v => v.id === rec.id) : -1;
+      if (i >= 0) out = list[i] = Object.assign({}, list[i], clean);
+      else if (builtin) { out = Object.assign({ id: builtin.id, builtin: true, createdAt: Date.now() }, clean); list.push(out); }
+      else if (rec.id) throw new Error('Ayat tidak ditemukan.');
+      else { out = Object.assign({ id: uid('verse'), createdAt: Date.now() }, clean); list.push(out); }
       save('lms_verses', list);
       DB.logActivity('verse.save', `Menyimpan ayat ${religion} (${reference})`, out.id);
       return out;
     },
+    /** Tambah banyak ayat sekaligus (impor). Rujukan yang sudah ada pada agama yang sama dilewati. */
+    addVersesBulk: (rows, actor) => {
+      if (!actor || actor.role !== 'admin') throw new Error('Hanya admin yang dapat mengelola ayat.');
+      const list = load('lms_verses', []);
+      const keyOf = (v) => v.religion + '|' + String(v.reference || '').toLowerCase().replace(/\s+/g, ' ').trim();
+      const have = new Set(DB.allVerses().map(keyOf));
+      let added = 0;
+      const now = Date.now();
+      (rows || []).forEach((r, n) => {
+        const v = { religion: String(r.religion || ''), reference: String(r.reference || '').trim().slice(0, 120), text: String(r.text || '').trim().slice(0, 1200),
+          source: String(r.source || '').trim().slice(0, 120), date: /^\d{4}-\d{2}-\d{2}$/.test(String(r.date || '')) ? r.date : '', active: true, reviewed: !!r.reviewed };
+        if (!RELIGIONS.includes(v.religion) || v.text.length < 5 || v.reference.length < 2 || have.has(keyOf(v))) return;
+        have.add(keyOf(v));
+        list.push(Object.assign({ id: uid('verse'), createdAt: now + n, updatedAt: now }, v));
+        added++;
+      });
+      if (added) { save('lms_verses', list); DB.logActivity('verse.bulk', `Mengimpor ${added} ayat`, null); }
+      return added;
+    },
     deleteVerse: (id, actor) => {
       if (!actor || actor.role !== 'admin') throw new Error('Hanya admin yang dapat mengelola ayat.');
+      const builtin = ((global.VersesData && VersesData.list) || []).find(b => b.id === id);
+      if (builtin) {
+        // Ayat bawaan tidak dapat dihapus dari berkas; dinonaktifkan agar tidak dirotasi lagi.
+        const cur = DB.allVerses().find(v => v.id === id) || builtin;
+        DB.saveVerse(Object.assign({}, cur, { id, active: false }), actor);
+        return;
+      }
       save('lms_verses', load('lms_verses', []).filter(v => v.id !== id));
       DB.logActivity('verse.delete', 'Menghapus ayat', id);
     },
-    /** Ayat hari ini: ayat yang dijadwalkan pada tanggal itu, atau rotasi harian. */
-    verseOfDay: (religion, ymd) => {
+    /** Posisi rotasi: { verse, pos (0-based), total, round } untuk satu agama & tanggal. */
+    verseCycle: (religion, ymd) => {
       if (!religion) return null;
-      const list = load('lms_verses', []).filter(v => v.religion === religion && v.active !== false);
+      const list = DB.allVerses().filter(v => v.religion === religion && v.active !== false);
       if (!list.length) return null;
       const pinned = list.find(v => v.date === ymd);
-      if (pinned) return pinned;
-      const pool = list.filter(v => !v.date).sort((a, b) => (a.createdAt - b.createdAt) || a.id.localeCompare(b.id));
-      if (!pool.length) return null;
-      const dayNo = Math.floor(Date.parse(ymd + 'T00:00:00Z') / 86400000);
-      return pool[((dayNo % pool.length) + pool.length) % pool.length];
+      const pool = list.filter(v => !v.date).sort((a, b) => (a._order - b._order) || String(a.id).localeCompare(String(b.id)));
+      const d = Math.floor(Date.parse(ymd + 'T00:00:00Z') / 86400000) - 19723;     // hari sejak 1 Jan 2024
+      if (!pool.length) return pinned ? { verse: pinned, pos: 0, total: 0, round: 1, pinned: true } : null;
+      const pos = ((d % pool.length) + pool.length) % pool.length;
+      return { verse: pinned || pool[pos], pos, total: pool.length, round: Math.floor(d / pool.length) + 1, pinned: !!pinned };
     },
+    /** Ayat hari ini: ayat yang dijadwalkan pada tanggal itu, atau ayat berikutnya dalam putaran. */
+    verseOfDay: (religion, ymd) => { const c = DB.verseCycle(religion, ymd); return c ? c.verse : null; },
 
-    /* ---------- Reading Text ---------- */
-    getReadingTexts: () => load('lms_reading_texts', []),
-    getReadingText: (id) => load('lms_reading_texts', []).find(t => t.id === id) || null,
-    saveReadingText: (rec, actor) => {
-      if (!actor || actor.role !== 'admin') throw new Error('Hanya admin yang dapat mengelola Reading Text.');
-      const title = String(rec.title || '').trim();
-      if (title.length < 3 || title.length > 140) throw new Error('Judul 3–140 karakter.');
-      const body = String(rec.body || '');
-      const plainLen = body.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().length;
-      if (plainLen < 80) throw new Error('Isi teks minimal 80 karakter.');
-      if (body.length > 60000) throw new Error('Isi teks terlalu panjang.');
-      const qs = Array.isArray(rec.questions) ? rec.questions : [];
-      if (qs.length < 1 || qs.length > 10) throw new Error('Sertakan 1–10 soal pemahaman.');
-      qs.forEach((q, i) => {
-        if (!String(q.text || '').trim()) throw new Error(`Soal ${i + 1} belum diisi.`);
-        const opts = (q.options || []).map(o => String(o || '').trim());
-        if (opts.length < 2 || opts.length > 6 || opts.some(o => !o)) throw new Error(`Soal ${i + 1}: isi 2–6 pilihan jawaban.`);
-        if (!(q.correctIndex >= 0 && q.correctIndex < opts.length)) throw new Error(`Soal ${i + 1}: pilih kunci jawaban.`);
-      });
-      const clean = { title, body, subtest: String(rec.subtest || '').slice(0, 80), level: ['mudah', 'sedang', 'sulit'].includes(rec.level) ? rec.level : 'sedang',
-        active: rec.active !== false, updatedAt: Date.now(),
-        questions: qs.map(q => ({ text: String(q.text).trim().slice(0, 600), options: q.options.map(o => String(o).trim().slice(0, 300)), correctIndex: Number(q.correctIndex) })) };
-      const list = load('lms_reading_texts', []);
-      let out;
-      if (rec.id) {
-        const i = list.findIndex(t => t.id === rec.id);
-        if (i < 0) throw new Error('Teks tidak ditemukan.');
-        out = list[i] = Object.assign({}, list[i], clean);
-      } else {
-        out = Object.assign({ id: uid('rt'), createdAt: Date.now(), createdBy: actor.id }, clean);
-        list.push(out);
-      }
-      save('lms_reading_texts', list);
-      DB.logActivity('reading.save', `Menyimpan Reading Text "${title}"`, out.id);
-      return out;
+    /* ---------- Reading Text streak = Teks Bacaan Bank Soal pilihan admin ----------
+     * Admin memilih teks bacaan (lms_passages) beserta soal-soalnya di Bank Soal → Teks Bacaan;
+     * id teks disimpan di pengaturan streakReadingIds. Soal Esai tidak dipakai (dinilai manual).
+     * Data lama lms_reading_texts dipindahkan sekali ke Bank Soal (DB.migrateReadingTexts). */
+    READING_MAX_Q: 12,
+    readingEligible: (q) => !!q && (q.questionType || 'Pilihan Ganda') !== 'Esai'
+      && (!global.Games || !Games.autoValid || Games.autoValid(q)),
+    readingQuestions: (pid) => DB.passageQuestions(pid).filter(DB.readingEligible).slice(0, DB.READING_MAX_Q),
+    readingPassageIds: () => {
+      const v = DB.getSettings().streakReadingIds;
+      return Array.isArray(v) ? [...new Set(v.filter(x => typeof x === 'string'))] : [];
     },
-    deleteReadingText: (id, actor) => {
-      if (!actor || actor.role !== 'admin') throw new Error('Hanya admin yang dapat mengelola Reading Text.');
-      save('lms_reading_texts', load('lms_reading_texts', []).filter(t => t.id !== id));
-      DB.logActivity('reading.delete', 'Menghapus Reading Text', id);
+    /** Teks yang dipilih admin dan punya minimal satu soal yang dapat dinilai otomatis. */
+    readingPassages: () => DB.readingPassageIds().map(id => DB.getPassage(id)).filter(p => p && DB.readingQuestions(p.id).length),
+    setReadingPassage: (pid, on, actor) => {
+      if (!actor || actor.role !== 'admin') throw new Error('Hanya admin yang memilih teks untuk tantangan Reading Text.');
+      const p = DB.getPassage(pid);
+      if (!p) throw new Error('Teks bacaan tidak ditemukan.');
+      if (on && !DB.readingQuestions(pid).length) throw new Error('Tambahkan minimal satu soal (selain Esai) ke teks ini terlebih dahulu.');
+      const ids = DB.readingPassageIds().filter(x => x !== pid && DB.getPassage(x));
+      if (on) ids.push(pid);
+      DB.setSetting('streakReadingIds', ids.slice(0, 300));
+      DB.logActivity('reading.pick', `${on ? 'Memakai' : 'Melepas'} teks "${p.title || 'Teks bacaan'}" untuk tantangan Reading Text`, pid);
+      return ids;
+    },
+    /**
+     * Pindahkan Reading Text lama (lms_reading_texts: teks + soal pilihan ganda tertanam) menjadi
+     * Teks Bacaan + soal Bank Soal, lalu pakai untuk tantangan streak. Aman dijalankan berulang.
+     * @returns {number} jumlah teks yang dipindahkan
+     */
+    migrateReadingTexts: (authorId) => {
+      const legacy = load('lms_reading_texts', []);
+      if (!legacy.length) return 0;
+      const esc = (t) => String(t == null ? '' : t).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+      const ids = DB.readingPassageIds();
+      legacy.forEach(rt => {
+        const subject = DB.SUBTEST_NAMES.includes(rt.subtest) ? rt.subtest : 'Literasi dalam Bahasa Indonesia';
+        const p = DB.findOrCreatePassage({ title: rt.title, html: rt.body || '', subject, source: 'reading-text' }, rt.createdBy || authorId);
+        if (!p) return;
+        if (!DB.passageQuestions(p.id).length) {
+          (rt.questions || []).forEach((q, i) => {
+            const opts = (q.options || []).map(o => '<p>' + esc(o) + '</p>');
+            if (opts.length < 2 || !(q.correctIndex >= 0 && q.correctIndex < opts.length)) return;
+            DB.addQuestion({ subject, questionType: 'Pilihan Ganda', difficulty: ['mudah', 'sedang', 'sulit'].includes(rt.level) ? rt.level : 'sedang',
+              text: '<p>' + esc(q.text) + '</p>', options: opts, correctIndex: Number(q.correctIndex), explanation: '', points: 1,
+              passageId: p.id, passageOrder: i, authorId: rt.createdBy || authorId, source: 'reading-text' });
+          });
+        }
+        if (rt.active !== false && !ids.includes(p.id)) ids.push(p.id);
+      });
+      DB.setSetting('streakReadingIds', ids);
+      save('lms_reading_texts', []);
+      return legacy.length;
     },
 
     /* ---------- Course mandiri (dikelola admin, tanpa tutor) ---------- */
@@ -3586,49 +5407,27 @@
     hubQType: (q) => hubQType(q),
     /** Apakah jawaban mentee untuk soal ini sudah lengkap (aturan sama dengan penilaian). */
     hubIsAnswered: (q, a) => hubAnswered(q, hubNormAnswer(q, a)),
+    /** Tutor course mandiri (ditetapkan admin): boleh menyusun kurikulum & menilai esai peserta. */
+    hubTutorIds: (course) => (course && Array.isArray(course.tutorIds) ? course.tutorIds : []),
+    isHubTutor: (user, course) => !!(user && course && user.role === 'guru' && DB.hubTutorIds(course).includes(user.id)),
+    hubCoursesForTutor: (userId) => load('lms_hub_courses', []).filter(c => DB.hubTutorIds(c).includes(userId)),
     saveHubCourse: (rec, actor) => {
       if (!actor || actor.role !== 'admin') throw new Error('Course hanya dapat dikelola admin.');
       const title = String(rec.title || '').trim();
       if (title.length < 3 || title.length > 140) throw new Error('Judul course 3–140 karakter.');
       const sections = Array.isArray(rec.sections) ? rec.sections : [];
-      sections.forEach((sec, si) => {
-        if (!String(sec.title || '').trim()) throw new Error(`Bab ${si + 1} belum diberi judul.`);
-        (sec.lessons || []).forEach((l, li) => {
-          const at = `${si + 1}.${li + 1}`;
-          if (!String(l.title || '').trim()) throw new Error(`Pelajaran ${at} belum diberi judul.`);
-          if (!['article', 'video', 'pdf', 'link', 'quiz'].includes(l.type)) throw new Error(`Jenis pelajaran ${at} tidak valid.`);
-          if ((l.type === 'video' || l.type === 'link' || l.type === 'pdf') && l.url && !/^https:\/\//i.test(l.url)) {
-            throw new Error(`Tautan pelajaran ${at} harus diawali https://`);
-          }
-          if (l.type === 'quiz') {
-            const qs = l.questions || [];
-            if (!qs.length) throw new Error(`Kuis ${at} belum memiliki soal.`);
-            if (qs.length > 60) throw new Error(`Kuis ${at} maksimal 60 soal.`);
-            qs.forEach((q, qi) => {
-              const prob = hubQuestionProblem(q);
-              if (prob) throw new Error(`Kuis ${at} soal ${qi + 1} belum lengkap: ${prob}.`);
-            });
-            if (!qs.some(q => hubQType(q) !== 'Esai')) {
-              throw new Error(`Kuis ${at} membutuhkan minimal satu soal yang dinilai otomatis (selain Esai).`);
-            }
-          }
-          // Normalisasi angka agar data lama & baru konsisten
-          l.durationMin = Math.max(0, Math.min(600, Math.round(Number(l.durationMin) || 0)));
-          l.dripDays = Math.max(0, Math.min(365, Math.round(Number(l.dripDays) || 0)));
-          // Waktu minimal hanya untuk pelajaran non-kuis (kuis selesai bila lulus).
-          if (l.type !== 'quiz' && l.minSec != null && l.minSec !== '') l.minSec = Math.max(0, Math.min(7200, Math.round(Number(l.minSec) || 0)));
-          else delete l.minSec;
-        });
-      });
+      validateHubSections(sections);
       const access = normHubAccess(rec);
       const list = load('lms_hub_courses', []);
       const now = Date.now();
       const inact = Number(rec.inactivityDays);
+      const gurus = new Set(load(KEYS.users, []).filter(u => u.role === 'guru').map(u => u.id));
       const clean = Object.assign({}, rec, {
         title, subtitle: String(rec.subtitle || '').trim().slice(0, 240),
         category: String(rec.category || '').trim().slice(0, 60), level: String(rec.level || '').slice(0, 30),
         outcomes: (rec.outcomes || []).map(x => String(x).trim()).filter(Boolean).slice(0, 12),
         requirements: (rec.requirements || []).map(x => String(x).trim()).filter(Boolean).slice(0, 12),
+        tutorIds: [...new Set((rec.tutorIds || []).filter(id => gurus.has(id)))].slice(0, 20),
         enrollMode: rec.enrollMode === 'assigned' ? 'assigned' : 'open',
         newStudentPolicy: rec.newStudentPolicy === 'fromJoin' ? 'fromJoin' : 'all',
         sequential: rec.sequential === 'lesson' || rec.sequential === 'section' ? rec.sequential : 'off',
@@ -3639,11 +5438,74 @@
       }, access);
       let out;
       const i = rec.id ? list.findIndex(c => c.id === rec.id) : -1;
+      const before = i >= 0 ? list[i] : null;
       if (i >= 0) out = list[i] = Object.assign({}, list[i], clean);
       else { out = Object.assign({ createdAt: now, createdBy: actor.id }, clean, { id: rec.id || uid('hub') }); list.push(out); }
       save('lms_hub_courses', list);
       DB.logActivity('hub.save', `Menyimpan course "${title}"`, out.id);
+      const added = out.tutorIds.filter(id => !DB.hubTutorIds(before).includes(id));
+      if (added.length) DB.notifyUsers(added, { type: 'course', icon: '📚', title: 'Anda menjadi tutor course mandiri', body: `${title} — susun materi dan nilai esai peserta di menu Course Mandiri.`, link: 'course-tutor' });
       return out;
+    },
+    /**
+     * Tutor course menyimpan isi course: hanya kurikulum (bab & pelajaran), deskripsi,
+     * subjudul, tujuan, dan persyaratan. Judul, akses, harga, sasaran, dan tutor tetap milik admin.
+     */
+    saveHubCourseByTutor: (rec, actor) => {
+      const cur = DB.getHubCourse(rec && rec.id);
+      if (!cur) throw new Error('Course tidak ditemukan.');
+      if (!DB.isHubTutor(actor, cur)) throw new Error('Hanya tutor course ini atau admin yang dapat mengubah isinya.');
+      if (cur.contentLocked) throw new Error('Isi course belum termuat penuh. Muat ulang halaman lalu coba lagi.');
+      const sections = Array.isArray(rec.sections) ? rec.sections : [];
+      validateHubSections(sections);
+      const out = Object.assign({}, cur, {
+        sections, description: global.RichText ? RichText.sanitize(rec.description || '') : String(rec.description || '').replace(/[<>]/g, ''),
+        subtitle: String(rec.subtitle || '').trim().slice(0, 240),
+        outcomes: (rec.outcomes || []).map(x => String(x).trim()).filter(Boolean).slice(0, 12),
+        requirements: (rec.requirements || []).map(x => String(x).trim()).filter(Boolean).slice(0, 12),
+        updatedAt: Date.now()
+      });
+      save('lms_hub_courses', load('lms_hub_courses', []).map(c => (c.id === cur.id ? out : c)));
+      return out;
+    },
+    /**
+     * Penilaian esai kuis oleh tutor course (atau admin): nilai 0–100 per soal esai dan umpan balik.
+     * Disimpan di progres peserta (review[lessonId]); peserta diberi notifikasi.
+     */
+    hubSaveReview: (courseId, studentId, lessonId, data, actor) => {
+      const c = DB.getHubCourse(courseId);
+      if (!c || !actor || !(actor.role === 'admin' || DB.isHubTutor(actor, c))) throw new Error('Hanya tutor course ini atau admin yang dapat menilai.');
+      const list = load('lms_hub_progress', []);
+      const prog = list.find(p => p.courseId === courseId && p.studentId === studentId);
+      if (!prog) throw new Error('Progres peserta tidak ditemukan.');
+      const lesson = DB.hubLessons(c).find(l => l.id === lessonId);
+      if (!lesson || lesson.type !== 'quiz') throw new Error('Kuis tidak ditemukan.');
+      const scores = {};
+      Object.keys((data && data.scores) || {}).forEach(k => {
+        const v = Number(data.scores[k]);
+        if (data.scores[k] === '' || data.scores[k] == null || !isFinite(v)) return;
+        if (v < 0 || v > 100) throw new Error('Nilai esai harus 0–100.');
+        scores[k] = Math.round(v);
+      });
+      const feedback = String((data && data.feedback) || '').replace(/[<>]/g, '').trim().slice(0, 2000);
+      if (!Object.keys(scores).length && !feedback) throw new Error('Isi nilai atau umpan balik terlebih dahulu.');
+      prog.review = Object.assign({}, prog.review, { [lessonId]: { scores, feedback, gradedBy: actor.id, gradedAt: Date.now() } });
+      save('lms_hub_progress', list);
+      DB.addNotification({ userId: studentId, type: 'course', icon: '📝', title: 'Esai kuis sudah dinilai',
+        body: `${c.title} — ${lesson.title}`, link: 'course' });
+      return prog;
+    },
+    /** Jumlah jawaban esai yang belum dinilai tutor pada satu course. */
+    hubPendingEssays: (course) => {
+      const quizzes = DB.hubLessons(course).filter(l => l.type === 'quiz' && (l.questions || []).some(q => hubQType(q) === 'Esai'));
+      let n = 0;
+      DB.getHubProgressByCourse(course.id).forEach(p => quizzes.forEach(l => {
+        const qr = (p.quiz || {})[l.id] || {};
+        const rv = (p.review || {})[l.id];
+        // Belum dinilai, atau jawaban dikirim ulang setelah dinilai.
+        if (qr.answers && (!rv || (Number(qr.at) || 0) > (Number(rv.gradedAt) || 0))) n++;
+      }));
+      return n;
     },
     deleteHubCourse: (id, actor) => {
       if (!actor || actor.role !== 'admin') throw new Error('Course hanya dapat dikelola admin.');
@@ -3746,7 +5608,7 @@
     /** Siswa mengirim bukti (berkas sudah diunggah ke proofKey). */
     hubSubmitPayment: ({ courseId, proofKey, proofName, note }) => {
       const actor = sessionActor();
-      if (!actor || actor.role !== 'siswa') throw new Error('Hanya siswa yang dapat mengirim bukti pembayaran.');
+      if (!actor || actor.role !== 'siswa') throw new Error('Hanya mentee yang dapat mengirim bukti pembayaran.');
       const c = DB.getHubCourse(courseId);
       if (!c || c.active === false || !DB.hubIsPaid(c)) throw new Error('Course tidak tersedia untuk dibayar.');
       const last = DB.hubPaymentFor(courseId, actor.id);
@@ -3762,7 +5624,7 @@
       list.push(rec);
       save('lms_hub_payments', list);
       const admins = load(KEYS.users, []).filter(u => u.role === 'admin' && u.status !== 'Dikeluarkan').map(u => u.id);
-      DB.notifyUsers(admins, { icon: '💳', title: 'Bukti pembayaran baru', body: `${actor.name || 'Siswa'} — ${c.title} (${DB.formatRupiah(c.price)})`, link: 'hub-pay' });
+      DB.notifyUsers(admins, { icon: '💳', title: 'Bukti pembayaran baru', body: `${actor.name || 'Mentee'} — ${c.title} (${DB.formatRupiah(c.price)})`, link: 'hub-pay' });
       return rec;
     },
     /** Admin menyetujui / menolak. Disetujui → siswa langsung terdaftar di course. */
@@ -3773,7 +5635,7 @@
       if (!p) throw new Error('Data pembayaran tidak ditemukan.');
       if (decision !== 'approved' && decision !== 'rejected') throw new Error('Keputusan tidak valid.');
       const why = String(reason || '').replace(/[<>]/g, '').trim().slice(0, 300);
-      if (decision === 'rejected' && !why) throw new Error('Tuliskan alasan penolakan agar siswa tahu yang harus diperbaiki.');
+      if (decision === 'rejected' && !why) throw new Error('Tuliskan alasan penolakan agar mentee tahu yang harus diperbaiki.');
       p.status = decision;
       p.rejectReason = decision === 'rejected' ? why : '';
       p.decidedAt = Date.now();
@@ -3895,10 +5757,8 @@
       const blocker = DB.hubLockMap(c, prog)[lessonId];
       if (blocker) throw new Error(`Selesaikan dulu pelajaran "${blocker.title}".`);
       const p = payload || {};
-      const user = findById(KEYS.users, studentId);
       const now = Date.now();
       let result = { passed: true, score: null };
-      let streakOk = true;
       if (lesson.type === 'quiz') {
         const qs = lesson.questions || [];
         const raw = Array.isArray(p.answers) ? p.answers : [];
@@ -3925,18 +5785,12 @@
         // Waktu minimal dibaca dari data course (bukan dari token) agar tidak dapat diperpendek.
         const wait = DB.hubLessonMinSec(lesson) - elapsed;
         if (wait > 0) throw new Error(`Pelajari dulu minimal ${Math.ceil(wait)} detik lagi.`);
-        streakOk = elapsed >= (LEARNING_TYPES.materi.minSec || HUB_DEFAULT_MIN_SEC);
         learningTokens.delete(p.token);
       }
       const already = !!(prog.completed || {})[lessonId];
       if (result.passed && !already) {
         prog.completed = Object.assign({}, prog.completed, { [lessonId]: now });
-        // Aktivitas belajar sah: pelajaran = "membaca materi", kuis = "mini quiz".
-        if (streakOk) {
-          try { appendLearning(user, lesson.type === 'quiz' ? 'miniquiz' : 'materi', 'hub:' + lessonId, { score: result.score }, now); } catch (e) { /* duplikasi diabaikan */ }
-        }
       }
-      result.streak = !!(result.passed && !already && streakOk);
       prog.lastLessonId = lessonId;
       prog.lastActiveAt = now;
       const visible = DB.hubLessons(c).filter(l => DB.hubLessonVisible(c, l, prog));
@@ -4212,6 +6066,9 @@
       if (global.BlobStore) BlobStore.clearAll().catch(() => {});
     }
   };
+
+  // Mode lokal: Reading Text lama/contoh → Teks Bacaan + soal Bank Soal (mode server: saat admin masuk).
+  if (!SERVER_MODE) { try { DB.migrateReadingTexts('u_admin'); } catch (e) { console.warn('[LMS] migrasi Reading Text', e); } }
 
   global.DB = DB;
 })(window);

@@ -3,10 +3,12 @@
  * Handler API LMS Rubela (dipanggil oleh api/rubela.js).
  * Semua jawaban berbentuk { ok: true, ... } atau { ok: false, error }.
  * ===================================================================*/
+const crypto = require('crypto');
 const store = require('./store');
 const security = require('./security');
 const rules = require('./rules');
 const catalog = require('../../js/sync-catalog.js');
+const QCore = require('../../js/question-core.js');
 const aiProviders = require('../../js/ai-providers.js');
 const push = require('./push');
 
@@ -15,7 +17,7 @@ const PRESENCE_TTL = 90 * 1000;
 const PULL_ROWS = 600;
 const PULL_BYTES = 3000000;
 const QUIZ_COOLDOWN = 60 * 1000;
-const ROLE_LABELS = { admin: 'Admin', guru: 'Guru', siswa: 'Siswa', orangtua: 'Orang Tua' };
+const ROLE_LABELS = { admin: 'Admin', guru: 'Tutor', siswa: 'Mentee', orangtua: 'Orang Tua' };
 const MASK = catalog.MASK;
 
 class HttpError extends Error {
@@ -112,28 +114,60 @@ async function health(db) {
 
 /* ============================ LOGIN ============================ */
 async function loginQuizConfig(db) {
-  const st = await store.readSettings(db, ['loginQuizEnabled', 'loginQuizRoles', 'loginQuizAttempts']);
+  const st = await store.readSettings(db, ['loginQuizEnabled', 'loginQuizRoles', 'loginQuizAttempts', 'loginQuizSources', 'loginQuizLevels']);
+  const src = Array.isArray(st.loginQuizSources) ? st.loginQuizSources.filter(x => QCore.LOGIN_SOURCES.includes(x)) : QCore.LOGIN_SOURCES.slice();
+  const lv = Array.isArray(st.loginQuizLevels) ? st.loginQuizLevels.filter(x => ['mudah', 'sedang', 'sulit'].includes(x)) : ['mudah', 'sedang'];
   return {
     enabled: st.loginQuizEnabled !== false,
     roles: Array.isArray(st.loginQuizRoles) ? st.loginQuizRoles : ['siswa'],
-    attempts: Math.max(1, Math.min(10, Number(st.loginQuizAttempts) || 3))
+    attempts: Math.max(1, Math.min(10, Number(st.loginQuizAttempts) || 3)),
+    sources: src.length ? src : ['security'],
+    levels: lv.length ? lv : ['mudah', 'sedang']
   };
 }
 
-async function activeQuestions(db) {
-  const rows = await db.query("SELECT id, v FROM kv WHERE k = 'lms_security_questions' AND v IS NOT NULL");
-  return rows.map(r => parse(r.v)).filter(q => q && q.active !== false && Array.isArray(q.options) && q.options.length >= 2
-    && q.correctIndex != null && q.options[q.correctIndex] != null);
+/**
+ * Kumpulan soal verifikasi dari sumber pilihan admin (Keamanan → Verifikasi Login): bank verifikasi,
+ * Bank Soal (termasuk soal tugas/CBT/streak), Soal Game, kuis Course Mandiri gratis, dan kuis grup yang
+ * sudah ditutup. Hanya PG/Benar–Salah singkat tanpa gambar (QCore.loginForm). Diambil acak & dibatasi
+ * agar login tetap cepat walau bank berisi ribuan soal.
+ */
+async function loginQuestionPool(db, cfg, exclude) {
+  const out = [];
+  const seen = new Set(exclude || []);
+  const take = (ref, src, q, levels) => {
+    if (seen.has(ref)) return;
+    const f = QCore.loginForm(q);
+    if (!f) return;
+    if (src !== 'security' && levels && !levels.includes(f.difficulty)) return;
+    seen.add(ref);
+    out.push(Object.assign({ ref, src }, f));
+  };
+  const lite = (k, extra) => db.query(`SELECT id, v FROM kv WHERE k = ? AND v IS NOT NULL AND length(v) < 12000
+    AND coalesce(json_extract(v, '$.questionType'), 'Pilihan Ganda') IN ('Pilihan Ganda', 'Benar/Salah')
+    AND json_extract(v, '$.passageId') IS NULL ${extra || ''} ORDER BY random() LIMIT 60`, [k]);
+  const jobs = [];
+  if (cfg.sources.includes('security')) jobs.push(db.query("SELECT id, v FROM kv WHERE k = 'lms_security_questions' AND v IS NOT NULL ORDER BY random() LIMIT 60")
+    .then(rows => rows.forEach(r => take('s:' + r.id, 'security', parse(r.v)))));
+  if (cfg.sources.includes('bank')) jobs.push(lite('lms_questions').then(rows => rows.forEach(r => take('b:' + r.id, 'bank', parse(r.v), cfg.levels))));
+  if (cfg.sources.includes('game')) jobs.push(lite('lms_game_questions', "AND json_extract(v, '$.gameKind') IS NULL")
+    .then(rows => rows.forEach(r => take('g:' + r.id, 'game', parse(r.v), cfg.levels))));
+  if (cfg.sources.includes('hub')) jobs.push(db.query("SELECT v FROM kv WHERE k = 'lms_hub_courses' AND v IS NOT NULL ORDER BY random() LIMIT 20")
+    .then(rows => rows.map(r => parse(r.v)).filter(QCore.hubFree).forEach(c => QCore.hubQuestions(c).slice(0, 40).forEach(x => take(x.ref, 'hub', x.q, cfg.levels)))));
+  if (cfg.sources.includes('group')) jobs.push(db.query("SELECT v FROM kv WHERE k = 'lms_group_posts' AND v IS NOT NULL AND json_extract(v, '$.kind') = 'quiz' ORDER BY random() LIMIT 30")
+    .then(rows => { const now = Date.now(); rows.map(r => parse(r.v)).filter(p => p && !p.deleted && QCore.groupQuizClosed(p, now)).forEach(p => QCore.groupQuestions(p).forEach(x => take(x.ref, 'group', x.q, cfg.levels))); }));
+  await Promise.all(jobs);
+  return out;
 }
 
-function publicQuestion(q) {
-  return { id: q.id, text: q.text, options: q.options, subtest: q.subtest || '', difficulty: q.difficulty || 'mudah' };
-}
-
-function pickQuestion(pool, used) {
-  const fresh = pool.filter(q => !used.includes(q.id));
-  const list = fresh.length ? fresh : pool;
-  return list.length ? list[Math.floor(Math.random() * list.length)] : null;
+/** Soal untuk dikirim ke peramban: tanpa kunci; pilihan diacak per tantangan. */
+function quizChallengeQuestion(q) {
+  const perm = q.options.map((_, i) => i);
+  for (let i = perm.length - 1; i > 0; i--) { const j = crypto.randomInt(i + 1); [perm[i], perm[j]] = [perm[j], perm[i]]; }
+  return {
+    pub: { id: q.ref, text: q.text, options: perm.map(i => q.options[i]), subtest: q.subtest || '', difficulty: q.difficulty || 'mudah', source: (QCore.SOURCES[q.src] || {}).label || '' },
+    secret: { ref: q.ref, key: perm.indexOf(q.key) }
+  };
 }
 
 async function login(db, req, body) {
@@ -173,16 +207,16 @@ async function login(db, req, body) {
   const quiz = await loginQuizConfig(db);
   if (quiz.enabled && quiz.roles.includes(user.role)) {
     if (quizState.lockedFor > 0) return { ok: false, error: `Terlalu banyak jawaban salah. Coba lagi dalam ${Math.ceil(quizState.lockedFor / 1000)} detik.` };
-    const pool = await activeQuestions(db);
+    const pool = await loginQuestionPool(db, quiz);
     if (pool.length) {
-      const q = pickQuestion(pool, []);
+      const pick = quizChallengeQuestion(pool[crypto.randomInt(pool.length)]);
       const challenge = security.randomId('lq');
-      const data = { userId: user.id, username: user.username, left: quiz.attempts, used: [q.id], qid: q.id };
+      const data = { userId: user.id, username: user.username, left: quiz.attempts, used: [pick.secret.ref], cur: pick.secret };
       await db.run([
         { sql: 'DELETE FROM challenges WHERE expires_at < ?', args: [now] },
         { sql: 'INSERT INTO challenges (id, user_id, data, expires_at) VALUES (?, ?, ?, ?)', args: [challenge, user.id, JSON.stringify(data), now + 10 * 60000] }
       ]);
-      return { ok: true, quiz: { challenge, question: publicQuestion(q), left: quiz.attempts, name: user.name || user.username } };
+      return { ok: true, quiz: { challenge, question: pick.pub, left: quiz.attempts, name: user.name || user.username } };
     }
   }
   const s = await createSession(db, user, req);
@@ -201,28 +235,32 @@ async function quizAnswer(db, req, body) {
     await db.run([{ sql: 'DELETE FROM challenges WHERE id = ?', args: [id] }]);
     return { ok: false, done: true, error: 'Akun tidak dapat digunakan. Hubungi admin.' };
   }
-  const q = await store.getRecord(db, 'lms_security_questions', data.qid);
+  const cur = data.cur && Number.isInteger(data.cur.key) ? data.cur : null;
   const pass = async () => {
     await db.run([{ sql: 'DELETE FROM challenges WHERE id = ?', args: [id] }]);
     await security.throttleClear(db, 'quiz:u:' + String(user.username || '').toLowerCase());
     const s = await createSession(db, user, req);
     return { ok: true, token: s.token, expiresAt: s.expiresAt, user: publicUser(user) };
   };
-  if (!q || pick === Number(q.correctIndex)) return pass();
+  if (!cur) {                                            // tantangan rusak/format lama: minta masuk ulang, jangan meloloskan
+    await db.run([{ sql: 'DELETE FROM challenges WHERE id = ?', args: [id] }]);
+    return { ok: false, done: true, error: 'Sesi verifikasi berakhir. Silakan masuk lagi.' };
+  }
+  if (pick === cur.key) return pass();
   const left = (Number(data.left) || 1) - 1;
   if (left <= 0) {
     await db.run([{ sql: 'DELETE FROM challenges WHERE id = ?', args: [id] }]);
     await security.throttleLock(db, 'quiz:u:' + String(user.username || '').toLowerCase(), QUIZ_COOLDOWN, now);
-    return { ok: false, done: true, correctIndex: Number(q.correctIndex), error: 'Kesempatan menjawab habis. Silakan coba masuk lagi dalam 1 menit.' };
+    return { ok: false, done: true, error: 'Kesempatan menjawab habis. Silakan coba masuk lagi dalam 1 menit.' };
   }
-  const pool = await activeQuestions(db);
+  // Kunci tidak dikirim balik: soal dari Bank Soal/kuis tidak boleh bocor lewat gerbang login.
   const used = Array.isArray(data.used) ? data.used : [];
-  const fresh = pool.filter(x => !used.includes(x.id));
+  const fresh = await loginQuestionPool(db, await loginQuizConfig(db), used);
   if (!fresh.length) return pass();                      // bank soal terlalu sedikit: jangan kunci pengguna
-  const next = fresh[Math.floor(Math.random() * fresh.length)];
-  const nextData = Object.assign({}, data, { left, qid: next.id, used: used.concat([next.id]).slice(-50) });
+  const next = quizChallengeQuestion(fresh[crypto.randomInt(fresh.length)]);
+  const nextData = Object.assign({}, data, { left, cur: next.secret, used: used.concat([next.secret.ref]).slice(-50) });
   await db.run([{ sql: 'UPDATE challenges SET data = ? WHERE id = ?', args: [JSON.stringify(nextData), id] }]);
-  return { ok: false, done: false, correctIndex: Number(q.correctIndex), left, question: publicQuestion(next) };
+  return { ok: false, done: false, left, question: next.pub };
 }
 
 /* ============================ REGISTER ============================ */
@@ -240,8 +278,9 @@ async function register(db, req, body) {
   const st = await security.throttleState(db, ipKey, now);
   if (st.lockedFor > 0) return { ok: false, error: 'Terlalu banyak pendaftaran dari jaringan ini. Coba lagi nanti.' };
   const hash = await security.hashPassword(password);
+  const vault = await store.vaultKey(db);
   const user = {
-    id: security.randomId('u'), role: 'siswa', name, email, username, kelas: 'X-A', status: 'Aktif',
+    id: security.randomId('u'), role: 'siswa', name, email, username, kelas: '', status: 'Aktif',   // kelas utama ditetapkan admin (bukan pilihan mentee)
     targetUniv: str(body.targetUniv, 160).trim(), targetMajor: str(body.targetMajor, 160).trim(), phone: str(body.phone, 40).trim(),
     birthDate: '', photo: '', religion: '', streakShare: false, createdAt: now
   };
@@ -262,6 +301,7 @@ async function register(db, req, body) {
     put('lms_users', user.id, user),
     put('lms_notifications', notif.id, notif),
     { sql: 'INSERT INTO auth (user_id, hash, updated_at) VALUES (?, ?, ?)', args: [user.id, hash, now] },
+    { sql: 'INSERT INTO auth_vault (user_id, enc, updated_at) VALUES (?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET enc = excluded.enc, updated_at = excluded.updated_at', args: [user.id, security.vaultEncrypt(vault.key, password), now] },
     { sql: "UPDATE meta SET value = ? WHERE name = 'ver'", args: [String(ver)] }
   ]);
   await security.throttleFail(db, ipKey, { limit: 10, windowMs: 3600000, lockMs: 3600000 }, now);
@@ -293,6 +333,127 @@ async function verify(db, req, body) {
     await security.throttleFail(db, key, { limit: 30, windowMs: 10 * 60000, lockMs: 5 * 60000 }, now);
   }
   return { ok: true, match };
+}
+
+/* ============================ BRANKAS PASSWORD (admin) ============================
+ * mode 'status' → id mana saja yang passwordnya tersimpan (tanpa membuka isinya).
+ * mode 'reveal' → admin memasukkan ulang passwordnya sendiri, lalu password akun
+ *                 non-admin yang diminta dibuka. Salah 5× dalam 10 menit → dikunci 5 menit. */
+async function pwVault(db, req, body) {
+  const { user } = await requireUser(db, req);
+  if (user.role !== 'admin') throw new HttpError(403, 'Hanya admin yang dapat melihat password akun.');
+  const ids = (Array.isArray(body.ids) ? body.ids : []).map(x => str(x, 200)).filter(Boolean).slice(0, 500);
+  const vault = await store.vaultKey(db);
+  if (!ids.length) return { ok: true, passwords: {}, stored: [], source: vault.source };
+  const qs = ids.map(() => '?').join(',');
+  const [vrows, urows] = await db.run([
+    { sql: `SELECT user_id, enc FROM auth_vault WHERE user_id IN (${qs})`, args: ids },
+    { sql: `SELECT id, json_extract(v, '$.role') AS r FROM kv WHERE k = 'lms_users' AND v IS NOT NULL AND id IN (${qs})`, args: ids }
+  ]);
+  const roleOf = new Map(urows.map(r => [r.id, r.r]));
+  const rows = vrows.filter(r => roleOf.has(r.user_id) && roleOf.get(r.user_id) !== 'admin');
+  if (body.mode !== 'reveal') return { ok: true, stored: rows.map(r => r.user_id), source: vault.source };
+
+  const now = Date.now();
+  const key = 'verify:vault:' + user.id;
+  const st = await security.throttleState(db, key, now);
+  if (st.lockedFor > 0) return { ok: false, error: `Terlalu banyak percobaan. Tunggu ${Math.ceil(st.lockedFor / 1000)} detik.` };
+  const auth = await db.query('SELECT hash FROM auth WHERE user_id = ?', [user.id]);
+  const match = !!(auth.length && await security.verifyPassword(str(body.password, 200), auth[0].hash));
+  if (!match) {
+    await security.throttleFail(db, key, { limit: 5, windowMs: 10 * 60000, lockMs: 5 * 60000 }, now);
+    return { ok: false, code: 'bad_password', error: 'Password admin salah.' };
+  }
+  await security.throttleClear(db, key);
+  const passwords = {};
+  const broken = [];
+  rows.forEach(r => {
+    const pw = security.vaultDecrypt(vault.key, r.enc);
+    if (pw == null) broken.push(r.user_id); else passwords[r.user_id] = pw;
+  });
+  return { ok: true, passwords, broken, source: vault.source };
+}
+
+/* ============================ ULASAN SESI (anonim) ============================
+ * Ulasan dikirim sendirian (bukan bersama antrean sinkron lain) agar urutan versinya
+ * tidak berdampingan dengan data lain milik pengirim yang terlihat tutor/admin. */
+async function sessionReview(db, req, body) {
+  const token = bearer(req);
+  if (!token) throw unauthorized();
+  const changes = normalizeChanges([body.change]);
+  if (changes.length !== 1 || changes[0].k !== 'lms_session_reviews') throw bad('Ulasan tidak valid.');
+  const out = await applyChanges(db, req, security.sha256(token), changes, Date.now(), null, { isolated: true });
+  return { ok: true, applied: out.applied, rejected: out.rejected };
+}
+
+/* ============================ RESET PROGRAM GAMIFIKASI (admin) ============================
+ * Menghapus progres mentee (Streak & XP, Arena, Game Battle, opsional Ruang Belajar) di server
+ * dalam satu transaksi: setiap baris menjadi tombstone ber-versi baru sehingga semua perangkat
+ * ikut menghapus saat sinkron. Batas reset (gamiResetAt) ditulis bersamaan, sehingga perangkat
+ * yang masih menyimpan data lama tidak dapat mengirimnya kembali (lihat rules.gamiProblem).
+ * Wajib memasukkan ulang password admin (dibatasi 5 percobaan / 10 menit). */
+async function gamiReset(db, req, body) {
+  const { user, tokenHash } = await requireUser(db, req);
+  if (user.role !== 'admin') throw new HttpError(403, 'Hanya admin yang dapat mereset progres mentee.');
+  const scopes = [...new Set((Array.isArray(body.scopes) ? body.scopes : []).map(x => str(x, 20)))].filter(s => catalog.GAMI_SCOPES[s]);
+  if (!scopes.length) return { ok: false, error: 'Pilih minimal satu bagian yang direset.' };
+  const now = Date.now();
+  const tkey = 'verify:gamireset:' + user.id;
+  const st = await security.throttleState(db, tkey, now);
+  if (st.lockedFor > 0) return { ok: false, error: `Terlalu banyak percobaan. Tunggu ${Math.ceil(st.lockedFor / 1000)} detik.` };
+  const auth = await db.query('SELECT hash FROM auth WHERE user_id = ?', [user.id]);
+  if (!(auth.length && await security.verifyPassword(str(body.password, 200), auth[0].hash))) {
+    await security.throttleFail(db, tkey, { limit: 5, windowMs: 10 * 60000, lockMs: 5 * 60000 }, now);
+    return { ok: false, code: 'bad_password', error: 'Password admin salah.' };
+  }
+  await security.throttleClear(db, tkey);
+
+  const keys = scopes.flatMap(s => catalog.GAMI_SCOPES[s].keys);
+  const inKeys = keys.map(() => '?').join(',');
+  const { tx, rows } = await db.begin([
+    "UPDATE meta SET value = value WHERE name = 'ver'",
+    "SELECT CAST(value AS INTEGER) AS v FROM meta WHERE name = 'ver'",
+    sessionStmt(tokenHash),
+    { sql: `SELECT COUNT(*) AS n FROM kv WHERE k IN (${inKeys}) AND v IS NOT NULL`, args: keys },
+    "SELECT v, seq FROM kv WHERE k = 'lms_settings' AND id = 'gamiResetAt'"
+  ]);
+  try {
+    if (!userFromSessionRows(rows[2], now)) throw unauthorized();
+    let ver = Number(rows[1][0] && rows[1][0].v) || 0;
+    const n = Number(rows[3][0] && rows[3][0].n) || 0;
+    const prevMap = rows[4][0] ? parse(rows[4][0].v) : null;
+    const map = {};
+    Object.keys(catalog.GAMI_SCOPES).forEach(k => { map[k] = prevMap && typeof prevMap === 'object' ? Math.max(0, Number(prevMap[k]) || 0) : 0; });
+    scopes.forEach(s => { map[s] = now; });
+    const base = ver;
+    ver += n;
+    const writes = [{
+      // Tombstone untuk setiap baris; versi berurutan unik (base+1 … base+n) agar tertarik oleh semua perangkat.
+      sql: `UPDATE kv SET v = NULL, ver = ? + r.n, updated_at = ?, updated_by = ?
+            FROM (SELECT k AS kk, id AS ii, ROW_NUMBER() OVER (ORDER BY k, id) AS n FROM kv WHERE k IN (${inKeys}) AND v IS NOT NULL) AS r
+            WHERE kv.k = r.kk AND kv.id = r.ii`,
+      args: [base, now, user.id].concat(keys)
+    }];
+    const put = (k, id, value, seq) => {
+      ver++;
+      writes.push({
+        sql: `INSERT INTO kv (k, id, v, ver, seq, updated_at, updated_by) VALUES (?, ?, ?, ?, ?, ?, ?)
+              ON CONFLICT(k, id) DO UPDATE SET v = excluded.v, ver = excluded.ver, updated_at = excluded.updated_at, updated_by = excluded.updated_by`,
+        args: [k, id, JSON.stringify(value), ver, seq || ver, now, user.id]
+      });
+    };
+    put('lms_settings', 'gamiResetAt', map, rows[4][0] ? Number(rows[4][0].seq) : 0);
+    const label = scopes.map(s => catalog.GAMI_SCOPES[s].label).join(', ');
+    const logId = security.randomId('act');
+    put('lms_activity_log', logId, { id: logId, at: now, actorId: user.id, actorName: user.name || user.username || '', actorRole: 'admin',
+      action: 'gami.reset', detail: `Mereset progres mentee: ${label} (${n} data)`, targetId: null });
+    writes.push({ sql: "UPDATE meta SET value = ? WHERE name = 'ver'", args: [String(ver)] });
+    await tx.commit(writes);
+    return { ok: true, removed: n, resetAt: map, scopes };
+  } catch (e) {
+    await tx.rollback();
+    throw e;
+  }
 }
 
 /* ============================ SYNC ============================ */
@@ -334,13 +495,16 @@ function sanitizePresence(p) {
   const tab = str(p.tab, 60);
   if (!/^[A-Za-z0-9_-]{4,60}$/.test(tab)) return null;
   if (p.gone) return { tab, gone: true };
-  return {
-    tab,
-    data: {
-      page: str(p.page, 60), visibility: p.visibility === 'hidden' ? 'hidden' : 'visible',
-      idle: Math.max(0, Math.min(86400000, int(p.idle, 0))), browser: str(p.browser, 30), os: str(p.os, 30), device: str(p.device, 30)
-    }
+  const data = {
+    page: str(p.page, 60), visibility: p.visibility === 'hidden' ? 'hidden' : 'visible',
+    idle: Math.max(0, Math.min(86400000, int(p.idle, 0))), browser: str(p.browser, 30), os: str(p.os, 30), device: str(p.device, 30)
   };
+  // Kesehatan koneksi tab (js/safe-save.js): antrean belum terkirim & riwayat putus sambung.
+  if (p.net && typeof p.net === 'object') {
+    const n = (v, max) => Math.max(0, Math.min(max, int(v, 0)));
+    data.net = { pending: n(p.net.pending, 100000), drops: n(p.net.drops, 10000), offlineMs: n(p.net.offlineMs, 7 * 86400000), lastDropAt: n(p.net.lastDropAt, 9e15) };
+  }
+  return { tab, data };
 }
 
 function presenceStmts(tokenHash, pres, now) {
@@ -462,6 +626,10 @@ async function fetchPull(db, ctx, metaRows, cursor, full, snap) {
     const groups = await db.query(GROUP_REF_SQL);
     ctx.groupAccess = rules.groupAccessFrom(groups.map(groupRef), ctx.id);
   }
+  if (ctx.role === 'guru' && !ctx.hubTutorOf && rows.some(r => r.k === 'lms_hub_progress')) {
+    const hubs = await db.query("SELECT id, json_extract(v, '$.tutorIds') AS tu FROM kv WHERE k = 'lms_hub_courses' AND v IS NOT NULL");
+    ctx.hubTutorOf = new Set(hubs.filter(r => jsonIds(r.tu).includes(ctx.id)).map(r => r.id));
+  }
   if (!ctx.isAdmin && !ctx.paidCourses && rows.some(r => r.k === 'lms_hub_courses')) {
     const paid = await db.query("SELECT json_extract(v, '$.courseId') AS c FROM kv WHERE k = 'lms_hub_payments' AND v IS NOT NULL AND json_extract(v, '$.studentId') = ? AND json_extract(v, '$.status') = 'approved'", [ctx.id]);
     ctx.paidCourses = new Set(paid.map(r => r.c));
@@ -476,9 +644,12 @@ async function fetchPull(db, ctx, metaRows, cursor, full, snap) {
   return { records, cursor: Number(cut), more };
 }
 
+/* Naikkan saat aturan baca (rules.present) diperketat: setiap perangkat menarik ulang seluruh datanya
+ * sekali sehingga salinan lokal yang kini tidak boleh dilihat (mis. kritik & saran milik orang lain) terhapus. */
+const VIEW_REV = 'r21';
 function viewSig(user) {
   const kids = Array.isArray(user.childIds) ? user.childIds.slice().sort().join(',') : '';
-  return security.sha256(user.id + '|' + user.role + '|' + kids).slice(0, 12);
+  return security.sha256(VIEW_REV + '|' + user.id + '|' + user.role + '|' + kids).slice(0, 12);
 }
 
 function chunk(list, n) {
@@ -569,7 +740,8 @@ async function housekeeping(db, now) {
  * Terapkan perubahan klien di dalam satu transaksi (kunci tulis diambil di
  * awal sehingga tidak ada lost update antar-perangkat).
  */
-async function applyChanges(db, req, tokenHash, changes, now, afterStmts) {
+async function applyChanges(db, req, tokenHash, changes, now, afterStmts, opts) {
+  const o = opts || {};
   // Hash password lebih dulu (di luar kunci tulis) supaya transaksi singkat.
   const pwHashes = new Map();
   for (const c of changes) {
@@ -577,6 +749,8 @@ async function applyChanges(db, req, tokenHash, changes, now, afterStmts) {
     const pw = c.op === 'put' ? (c.v && c.v.password) : c.set.password;
     if (typeof pw === 'string' && pw.length >= 6 && pw.length <= 200) pwHashes.set(c.id, await security.hashPassword(pw));
   }
+  // Kunci brankas password (salinan terenkripsi untuk dilihat admin) — hanya bila ada password baru.
+  const vault = pwHashes.size ? await store.vaultKey(db) : null;
 
   const byKey = new Map();
   changes.forEach(c => { if (!byKey.has(c.k)) byKey.set(c.k, []); byKey.get(c.k).push(c.id); });
@@ -608,7 +782,7 @@ async function applyChanges(db, req, tokenHash, changes, now, afterStmts) {
   let idxRefs = -1;
   if (byKey.has('lms_hub_payments') || byKey.has('lms_hub_progress')) {
     idxRefs = head.length + reads.length + extra.length;
-    extra.push("SELECT id, json_extract(v, '$.accessType') AS t, json_extract(v, '$.price') AS p, json_extract(v, '$.active') AS a FROM kv WHERE k = 'lms_hub_courses' AND v IS NOT NULL");
+    extra.push("SELECT id, json_extract(v, '$.accessType') AS t, json_extract(v, '$.price') AS p, json_extract(v, '$.active') AS a, json_extract(v, '$.tutorIds') AS tu FROM kv WHERE k = 'lms_hub_courses' AND v IS NOT NULL");
     extra.push({
       sql: "SELECT id, json_extract(v, '$.courseId') AS c, json_extract(v, '$.status') AS s FROM kv WHERE k = 'lms_hub_payments' AND v IS NOT NULL AND json_extract(v, '$.studentId') = (SELECT user_id FROM sessions WHERE token_hash = ?)",
       args: [tokenHash]
@@ -622,9 +796,11 @@ async function applyChanges(db, req, tokenHash, changes, now, afterStmts) {
     idxCbtRefs = head.length + reads.length + extra.length;
     extra.push({
       sql: `SELECT id, json_extract(v, '$.remedialOf') AS r, json_extract(v, '$.targetStudentIds') AS t,
-              json_extract(v, '$.startAt') AS s, json_extract(v, '$.endAt') AS e
+              json_extract(v, '$.startAt') AS s, json_extract(v, '$.endAt') AS e,
+              json_extract(v, '$.kind') AS kd, json_extract(v, '$.status') AS st, json_extract(v, '$.publishAt') AS pa,
+              json_extract(v, '$.extensions.' || json_quote((SELECT user_id FROM sessions WHERE token_hash = ?))) AS ex
             FROM kv WHERE k = 'lms_cbts' AND v IS NOT NULL AND id IN (${attemptCbtIds.map(() => '?').join(',')})`,
-      args: attemptCbtIds
+      args: [tokenHash].concat(attemptCbtIds)
     });
     extra.push("SELECT v FROM kv WHERE k = 'lms_settings' AND id = 'remedialEnabled'");
   }
@@ -639,24 +815,122 @@ async function applyChanges(db, req, tokenHash, changes, now, afterStmts) {
       ? { sql: `SELECT id, ${GROUP_POST_COLS} FROM kv WHERE k = 'lms_group_posts' AND v IS NOT NULL AND id IN (${quizIds.map(() => '?').join(',')})`, args: quizIds }
       : "SELECT id FROM kv WHERE 0");
   }
+  // Rujukan jadwal & presensi: tutor tiap kelas + rencana kelas (hak tutor per pertemuan).
+  let idxTeachRefs = -1;
+  if (byKey.has('lms_attendance') || byKey.has('lms_class_plans') || byKey.has('lms_material_plans')) {
+    idxTeachRefs = head.length + reads.length + extra.length;
+    extra.push("SELECT id, json_extract(v, '$.teacherIds') AS t, json_extract(v, '$.teacherId') AS t1, json_extract(v, '$.subtest') AS st FROM kv WHERE k = 'lms_courses' AND v IS NOT NULL");
+    extra.push(byKey.has('lms_attendance')
+      ? `SELECT id, json_extract(v, '$.courseId') AS c, json_extract(v, '$.date') AS d, json_extract(v, '$.time') AS tm,
+           json_extract(v, '$.status') AS s, json_extract(v, '$.teacherIds') AS t, json_extract(v, '$.teacherId') AS t1
+         FROM kv WHERE k = 'lms_class_plans' AND v IS NOT NULL`
+      : "SELECT id FROM kv WHERE 0");
+  }
+  // Rujukan setoran soal tryout: jenis & subtest tryout tujuan.
+  let idxTryRefs = -1;
+  const contribCbtIds = [...new Set(changes.filter(c => c.k === 'lms_cbt_contribs' && c.op === 'put' && c.v && typeof c.v.cbtId === 'string')
+    .map(c => c.v.cbtId.slice(0, 200)))].slice(0, 100);
+  if (contribCbtIds.length) {
+    idxTryRefs = head.length + reads.length + extra.length;
+    extra.push({
+      sql: `SELECT id, json_extract(v, '$.kind') AS kd, json_extract(v, '$.sections') AS sec FROM kv
+            WHERE k = 'lms_cbts' AND v IS NOT NULL AND id IN (${contribCbtIds.map(() => '?').join(',')})`,
+      args: contribCbtIds
+    });
+  }
+  // Rujukan ulasan sesi: pertemuan yang diulas, pendaftaran & presensi pengirim, ulasan miliknya.
+  let idxReviewRefs = -1;
+  const reviewPlanIds = [...new Set(changes.filter(c => c.k === 'lms_session_reviews' && c.op !== 'del')
+    .map(c => (c.op === 'put' ? c.v && c.v.planId : c.set && c.set.planId)).filter(x => typeof x === 'string').map(x => x.slice(0, 200)))].slice(0, 20);
+  if (byKey.has('lms_session_reviews')) {
+    idxReviewRefs = head.length + reads.length + extra.length;
+    const me = "(SELECT user_id FROM sessions WHERE token_hash = ?)";
+    extra.push(reviewPlanIds.length ? {
+      sql: `SELECT id, json_extract(v, '$.courseId') AS c, json_extract(v, '$.date') AS d, json_extract(v, '$.time') AS tm, json_extract(v, '$.endTime') AS et,
+              json_extract(v, '$.status') AS s, json_extract(v, '$.teacherIds') AS t, json_extract(v, '$.teacherId') AS t1
+            FROM kv WHERE k = 'lms_class_plans' AND v IS NOT NULL AND id IN (${reviewPlanIds.map(() => '?').join(',')})`,
+      args: reviewPlanIds
+    } : "SELECT id FROM kv WHERE 0");
+    extra.push({ sql: `SELECT json_extract(v, '$.courseId') AS c FROM kv WHERE k = 'lms_enrollments' AND v IS NOT NULL AND json_extract(v, '$.studentId') = ${me}`, args: [tokenHash] });
+    extra.push({
+      sql: `SELECT json_extract(v, '$.courseId') AS c, json_extract(v, '$.date') AS d, json_extract(v, '$.planId') AS p, json_extract(v, '$.status') AS s
+            FROM kv WHERE k = 'lms_attendance' AND v IS NOT NULL AND json_extract(v, '$.userId') = ${me} AND json_extract(v, '$.date') >= ?`,
+      args: [tokenHash, new Date(now - 40 * 86400000).toISOString().slice(0, 10)]
+    });
+    extra.push({ sql: `SELECT id, json_extract(v, '$.planId') AS p FROM kv WHERE k = 'lms_session_reviews' AND v IS NOT NULL AND json_extract(v, '$.by') = ${me}`, args: [tokenHash] });
+  }
+  // Status program gamifikasi (jeda / batas reset) untuk kiriman yang menyentuh data Streak, Arena, Game.
+  let idxGamiRefs = -1;
+  if ([...byKey.keys()].some(k => catalog.gamiScopeOf(k))) {
+    idxGamiRefs = head.length + reads.length + extra.length;
+    extra.push("SELECT id, v FROM kv WHERE k = 'lms_settings' AND v IS NOT NULL AND id IN ('gamiStatus', 'gamiLaunchAt', 'gamiResetAt', 'streakEnabled')");
+  }
+  // Rujukan Kritik & Saran: peran & status akun penerima (penerima harus akun tutor terdaftar).
+  let idxFbRefs = -1;
+  const fbRecipients = [...new Set(changes.filter(c => c.k === 'lms_feedbacks' && c.op === 'put' && c.v && typeof c.v.recipientId === 'string')
+    .map(c => c.v.recipientId.slice(0, 200)))].slice(0, 200);
+  if (fbRecipients.length) {
+    idxFbRefs = head.length + reads.length + extra.length;
+    extra.push({
+      sql: `SELECT id, json_extract(v, '$.role') AS r, json_extract(v, '$.status') AS s FROM kv WHERE k = 'lms_users' AND v IS NOT NULL AND id IN (${fbRecipients.map(() => '?').join(',')})`,
+      args: fbRecipients
+    });
+  }
   const { tx, rows } = await db.begin(head.concat(reads, extra));
   try {
     const user = userFromSessionRows(rows[2], now);
     if (!user) throw unauthorized();
-    const ctx = rules.makeCtx(user);
+    const ctx = rules.makeCtx(user, { isolated: !!o.isolated, now });
+    if (idxGamiRefs >= 0) {
+      const st = {};
+      (rows[idxGamiRefs] || []).forEach(r => { st[r.id] = parse(r.v); });
+      ctx.refs = Object.assign(ctx.refs || {}, { gami: rules.gamiStateOf(st, now) });
+    }
+    if (idxReviewRefs >= 0) {
+      const ids = (raw, one) => { const a = jsonIds(raw); return a.length ? a : (one ? [String(one)] : []); };
+      const plans = new Map();
+      (rows[idxReviewRefs] || []).forEach(r => plans.set(r.id, { courseId: r.c, date: r.d, time: r.tm || '', endTime: r.et || '', status: r.s, teacherIds: ids(r.t, r.t1) }));
+      ctx.refs = Object.assign(ctx.refs || {}, { review: {
+        plans,
+        enrolled: new Set((rows[idxReviewRefs + 1] || []).map(r => r.c)),
+        attendance: (rows[idxReviewRefs + 2] || []).map(r => ({ courseId: r.c, date: r.d, planId: r.p || null, status: r.s })),
+        mine: (rows[idxReviewRefs + 3] || []).map(r => ({ id: r.id, planId: r.p }))
+      } });
+    }
+    if (idxTryRefs >= 0) {
+      const tryouts = new Map();
+      (rows[idxTryRefs] || []).forEach(r => {
+        if (r.kd !== 'tryout') return;
+        let sec = [];
+        try { sec = typeof r.sec === 'string' ? JSON.parse(r.sec) : (r.sec || []); } catch (e) { sec = []; }
+        tryouts.set(r.id, { subtests: Array.isArray(sec) ? sec.map(s => s && s.subtest).filter(x => typeof x === 'string') : [] });
+      });
+      ctx.refs = Object.assign(ctx.refs || {}, { tryouts });
+    }
+    if (idxFbRefs >= 0) {
+      const users = new Map();
+      (rows[idxFbRefs] || []).forEach(r => users.set(r.id, { r: r.r, s: r.s || 'Aktif' }));
+      ctx.refs = Object.assign(ctx.refs || {}, { users });
+    }
     if (idxRefs >= 0) {
       const courses = new Map();
       (rows[idxRefs] || []).forEach(r => courses.set(r.id, {
-        accessType: r.t || 'free', price: r.p == null ? null : Number(r.p), active: !(r.a === 0 || r.a === false || r.a === 'false')
+        accessType: r.t || 'free', price: r.p == null ? null : Number(r.p), active: !(r.a === 0 || r.a === false || r.a === 'false'),
+        tutorIds: jsonIds(r.tu)
       }));
-      ctx.refs = { courses, myPayments: (rows[idxRefs + 1] || []).map(r => ({ id: r.id, courseId: r.c, status: r.s })) };
+      ctx.refs = Object.assign(ctx.refs || {}, { courses, myPayments: (rows[idxRefs + 1] || []).map(r => ({ id: r.id, courseId: r.c, status: r.s })) });
+      // Nilai balasan untuk tutor course memuat jawaban peserta (lihat rules.present).
+      if (ctx.role === 'guru') ctx.hubTutorOf = new Set([...courses].filter(([, c]) => c.tutorIds.includes(ctx.id)).map(([id]) => id));
     }
     if (idxCbtRefs >= 0) {
       const cbts = new Map();
       (rows[idxCbtRefs] || []).forEach(r => {
         let t = [];
         try { t = r.t ? JSON.parse(r.t) : []; } catch (e) { t = []; }
-        cbts.set(r.id, { remedialOf: r.r || null, targetStudentIds: Array.isArray(t) ? t.map(String) : [], startAt: Number(r.s) || 0, endAt: Number(r.e) || 0 });
+        let ex = null;
+        try { ex = r.ex ? (typeof r.ex === 'string' ? JSON.parse(r.ex) : r.ex) : null; } catch (e) { ex = null; }
+        cbts.set(r.id, { remedialOf: r.r || null, targetStudentIds: Array.isArray(t) ? t.map(String) : [], startAt: Number(r.s) || 0, endAt: Number(r.e) || 0,
+          kind: r.kd || null, status: r.st || null, publishAt: Number(r.pa) || 0, ext: ex && typeof ex === 'object' ? ex : null });
       });
       const sw = (rows[idxCbtRefs + 1] || [])[0];
       ctx.refs = Object.assign(ctx.refs || {}, { cbts, remedialEnabled: !(sw && parse(sw.v) === false), now });
@@ -668,6 +942,27 @@ async function applyChanges(db, req, tokenHash, changes, now, afterStmts) {
       (rows[idxGroupRefs + 1] || []).forEach(r => groupPosts.set(r.id, groupPostRef(r)));
       ctx.refs = Object.assign(ctx.refs || {}, { groups, groupPosts });
       ctx.groupAccess = rules.groupAccessFrom([...groups.values()], ctx.id);
+    }
+    if (idxTeachRefs >= 0) {
+      const ids = (raw, one) => { const a = jsonIds(raw); return a.length ? a : (one ? [String(one)] : []); };
+      const courses = new Map();
+      const subtests = new Map();      // subtest → Set(tutor) dari kelas yang diampu (rencana materi per subtest)
+      (rows[idxTeachRefs] || []).forEach(r => {
+        const tutors = ids(r.t, r.t1);
+        courses.set(r.id, tutors);
+        if (typeof r.st === 'string' && r.st) {
+          if (!subtests.has(r.st)) subtests.set(r.st, new Set());
+          tutors.forEach(t => subtests.get(r.st).add(t));
+        }
+      });
+      const plans = new Map();
+      (rows[idxTeachRefs + 1] || []).forEach(r => {
+        if (r.c) plans.set(r.id, { courseId: r.c, date: r.d, time: r.tm || '', status: r.s, teacherIds: ids(r.t, r.t1) });
+      });
+      // plans     = keadaan tersimpan (dipakai memeriksa presensi lama yang diubah/dihapus).
+      // plansNext = keadaan setelah perubahan rencana di kiriman ini DITERIMA (sesi baru lalu langsung diabsen,
+      //             atau sesi selesai dipindah ke kelas subtest lain beserta presensinya). Diisi saat loop di bawah.
+      ctx.refs = Object.assign(ctx.refs || {}, { teach: { courses, plans, plansNext: new Map(plans), subtests } });
     }
     let ver = Number(rows[1][0] && rows[1][0].v) || 0;
     const current = new Map();
@@ -699,12 +994,20 @@ async function applyChanges(db, req, tokenHash, changes, now, afterStmts) {
       const meta = catalog.info(k) || {};
       if (meta.quiet) return;
       if (meta.target) {
-        [value, before].forEach(r => { if (r) meta.target.forEach(f => { if (typeof r[f] === 'string') targets.add(r[f]); }); });
+        [value, before].forEach(r => {
+          if (!r) return;
+          meta.target.forEach(f => {
+            if (typeof r[f] === 'string') targets.add(r[f]);
+            else if (Array.isArray(r[f])) r[f].slice(0, 300).forEach(u => { if (typeof u === 'string') targets.add(u); });
+          });
+        });
       } else broadcastAll = true;
     };
     const activeAdmins = () => [...userIdx.entries()].filter(([, x]) => x.r === 'admin' && x.s !== 'Dikeluarkan').length;
 
-    for (const c of changes) {
+    // Rencana kelas diperiksa lebih dulu agar presensi di kiriman yang sama memakai rencana yang sudah diterima.
+    const ordered = changes.filter(c => c.k === 'lms_class_plans').concat(changes.filter(c => c.k !== 'lms_class_plans'));
+    for (const c of ordered) {
       const key = c.k + '\u0001' + c.id;
       const cur = current.get(key) || null;
       const before = cur ? cur.v : null;
@@ -729,6 +1032,13 @@ async function applyChanges(db, req, tokenHash, changes, now, afterStmts) {
       };
       if (!verdict.ok) { reject(verdict.reason); continue; }
       let value = verdict.value;
+      if (c.k === 'lms_class_plans' && ctx.refs && ctx.refs.teach) {
+        const nx = ctx.refs.teach.plansNext;
+        if (value && typeof value.courseId === 'string') {
+          const tids = Array.isArray(value.teacherIds) && value.teacherIds.length ? value.teacherIds.map(String) : (value.teacherId ? [String(value.teacherId)] : []);
+          nx.set(c.id, { courseId: value.courseId, date: value.date, time: value.time || '', status: value.status, teacherIds: tids });
+        } else nx.delete(c.id);
+      }
 
       if (c.k === 'lms_users') {
         if (password != null && password !== '') {
@@ -760,6 +1070,12 @@ async function applyChanges(db, req, tokenHash, changes, now, afterStmts) {
       const newVer = (value != null && before != null && rules.same(value, before)) ? cur.ver : put(c.k, c.id, value, cur ? cur.seq : 0);
       if (GROUP_KEYS.has(c.k)) groupNudge(ctx, c.k, c.id, value, before, targets);
       else noteNudge(c.k, value, before);
+      if (c.k === 'lms_hub_courses' && JSON.stringify((before && before.tutorIds) || []) !== JSON.stringify((value && value.tutorIds) || [])) {
+        // Tutor course berubah → progres peserta dikirim ulang agar tutor baru menerima jawaban kuis untuk dinilai.
+        ver++;
+        writes.push({ sql: "UPDATE kv SET ver = ?, updated_at = ?, updated_by = ? WHERE k = 'lms_hub_progress' AND v IS NOT NULL AND json_extract(v, '$.courseId') = ?", args: [ver, now, user.id, c.id] });
+        broadcastAll = true;
+      }
       if (c.k === 'lms_hub_payments') {
         // Akses berubah → naikkan versi course agar perangkat siswa menarik ulang (isi terbuka/tertutup).
         const was = before && before.status === 'approved', now2 = value && value.status === 'approved';
@@ -775,10 +1091,17 @@ async function applyChanges(db, req, tokenHash, changes, now, afterStmts) {
           if (value.studentId === ctx.id) ctx.refs.myPayments.push({ id: c.id, courseId: value.courseId, status: value.status });
         }
       }
-      if (c.k === 'lms_notifications' && before == null && value && typeof value.userId === 'string') createdNotifs.push(value);
+      // Notifikasi terjadwal (showAt di masa depan, mis. tryout yang terbit nanti) tidak dikirim sebagai push sekarang.
+      if (c.k === 'lms_notifications' && before == null && value && typeof value.userId === 'string' && !(Number(value.showAt) > now + 60000)) createdNotifs.push(value);
       if (c.k === 'lms_users') {
         if (password && pwHashes.has(c.id)) {
           writes.push({ sql: 'INSERT INTO auth (user_id, hash, updated_at) VALUES (?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET hash = excluded.hash, updated_at = excluded.updated_at', args: [c.id, pwHashes.get(c.id), now] });
+          // Brankas: salinan terenkripsi untuk akun non-admin (password admin tidak pernah disimpan dapat dibuka).
+          if (vault && value && value.role !== 'admin') {
+            writes.push({ sql: 'INSERT INTO auth_vault (user_id, enc, updated_at) VALUES (?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET enc = excluded.enc, updated_at = excluded.updated_at', args: [c.id, security.vaultEncrypt(vault.key, password), now] });
+          } else {
+            writes.push({ sql: 'DELETE FROM auth_vault WHERE user_id = ?', args: [c.id] });
+          }
           // Password berubah: keluarkan sesi lain (sesi sendiri tetap berlaku).
           writes.push({ sql: 'DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?', args: [c.id, c.id === ctx.id ? tokenHash : ''] });
           // Admin mengganti password bawaannya sendiri → hentikan penyelarasan otomatis
@@ -789,7 +1112,11 @@ async function applyChanges(db, req, tokenHash, changes, now, afterStmts) {
             writes.push({ sql: "INSERT INTO meta (name, value) VALUES ('admin_pw_src', ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value", args: ['ui:' + codeTag] });
           }
         }
+        if (value && value.role === 'admin' && before && before.role !== 'admin' && !(password && pwHashes.has(c.id))) {
+          writes.push({ sql: 'DELETE FROM auth_vault WHERE user_id = ?', args: [c.id] });      // naik menjadi admin
+        }
         if (value == null) {
+          writes.push({ sql: 'DELETE FROM auth_vault WHERE user_id = ?', args: [c.id] });
           writes.push({ sql: 'DELETE FROM auth WHERE user_id = ?', args: [c.id] });
           writes.push({ sql: 'DELETE FROM sessions WHERE user_id = ?', args: [c.id] });
           writes.push({ sql: 'DELETE FROM presence WHERE user_id = ?', args: [c.id] });
@@ -1044,9 +1371,15 @@ const BLOB_CHUNK_MAX = 1100000;   // karakter base64 per bagian (~800 KB data)
  * images:true = isi wajib PNG/JPEG/WEBP (diperiksa dari byte awal, bukan dari nama/tipe kiriman).
  */
 function blobPolicy(ctx, key) {
-  const m = /^(music|cap|qris|proof):([A-Za-z0-9_.:-]{1,200})$/.exec(String(key || ''));
+  const m = /^(music|cap|qris|proof|wb):([A-Za-z0-9_.:-]{1,200})$/.exec(String(key || ''));
   if (!m) return null;
   if (m[1] === 'music') return { read: true, write: ctx.isAdmin, del: ctx.isAdmin, maxBytes: 16 * 1024 * 1024 };
+  // Halaman PDF / gambar whiteboard: "wb:<kelas>:<papan>:<berkas>". Hak per kelas dicek di wbAccess().
+  if (m[1] === 'wb') {
+    if (!/^[A-Za-z0-9_.-]{1,80}:[A-Za-z0-9_.-]{1,80}:/.test(m[2])) return null;
+    const staff = ctx.isAdmin || ctx.role === 'guru';
+    return { read: true, write: staff, del: staff, maxBytes: WB_FILE_MAX, images: true, wb: m[2].split(':')[0] };
+  }
   if (m[1] === 'qris') return { read: true, write: ctx.isAdmin, del: ctx.isAdmin, maxBytes: 1536 * 1024, images: true };
   const owner = m[2].split(':')[0];
   const mine = owner === ctx.id;
@@ -1055,6 +1388,27 @@ function blobPolicy(ctx, key) {
     return { read: mine || ctx.isAdmin, write: mine && ctx.role === 'siswa', del: ctx.isAdmin, maxBytes: 3 * 1024 * 1024, images: true, once: true };
   }
   return { read: mine, write: mine && ctx.role === 'siswa', del: mine || ctx.isAdmin, maxBytes: 4 * 1024 * 1024 };
+}
+
+const WB_FILE_MAX = 900 * 1024;               // satu halaman PDF/gambar setelah dikompres di browser
+const WB_COURSE_MAX = 8 * 1024 * 1024;        // total berkas whiteboard per kelas
+/**
+ * Hak berkas whiteboard per kelas: tutor kelas & admin menulis; anggota kelas
+ * (mentee terdaftar, orang tuanya, tutor kelas) membaca.
+ */
+async function wbAccess(db, user, ctx, courseId, write) {
+  if (ctx.isAdmin) return true;
+  const rows = await db.query("SELECT v FROM kv WHERE k = 'lms_courses' AND id = ? AND v IS NOT NULL", [courseId]);
+  const course = rows.length ? parse(rows[0].v) : null;
+  if (!course) return false;
+  const tutors = Array.isArray(course.teacherIds) && course.teacherIds.length ? course.teacherIds : (course.teacherId ? [course.teacherId] : []);
+  if (ctx.role === 'guru') return tutors.includes(user.id);
+  if (write) return false;
+  const ids = ctx.role === 'orangtua' ? (Array.isArray(user.childIds) ? user.childIds.map(String) : []) : [user.id];
+  if (!ids.length) return false;
+  const en = await db.query(`SELECT 1 FROM kv WHERE k = 'lms_enrollments' AND v IS NOT NULL AND json_extract(v, '$.courseId') = ?
+    AND json_extract(v, '$.studentId') IN (${ids.map(() => '?').join(',')}) LIMIT 1`, [courseId].concat(ids));
+  return en.length > 0;
 }
 
 const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/webp'];
@@ -1075,6 +1429,14 @@ async function blobPut(db, req, body) {
   const pol = blobPolicy(ctx, key);
   if (!pol || !pol.write) throw forbidden('Anda tidak berhak mengunggah berkas ini.');
   const part = int(body.part, -1), parts = int(body.parts, 0), size = int(body.size, -1);
+  if (pol.wb && part === 0) {
+    if (!(await wbAccess(db, user, ctx, pol.wb, true))) throw forbidden('Hanya tutor kelas ini dan admin yang dapat mengunggah berkas whiteboard.');
+    const pre = 'wb:' + pol.wb + ':';
+    const [used] = await db.query('SELECT COALESCE(SUM(size), 0) AS s FROM blob_meta WHERE key >= ? AND key < ? AND key <> ?', [pre, pre.slice(0, -1) + ';', key]);
+    if (Number(used && used.s) + Math.max(0, size) > WB_COURSE_MAX) {
+      throw bad(`Ruang berkas whiteboard kelas ini (${WB_COURSE_MAX / 1048576} MB) sudah penuh. Hapus papan berisi PDF/gambar lama terlebih dahulu.`);
+    }
+  }
   const data = typeof body.data === 'string' ? body.data : '';
   if (!(parts >= 1 && parts <= 40 && part >= 0 && part < parts)) throw bad('Bagian berkas tidak valid.');
   if (!(size >= 0 && size <= pol.maxBytes)) throw bad('Ukuran berkas melebihi batas.');
@@ -1120,6 +1482,7 @@ async function blobGet(db, req, body) {
   const key = str(body.key, 240);
   const pol = blobPolicy(ctx, key);
   if (!pol || !pol.read) throw forbidden('Anda tidak berhak membuka berkas ini.');
+  if (pol.wb && !(await wbAccess(db, user, ctx, pol.wb, false))) throw forbidden('Berkas whiteboard ini hanya untuk anggota kelasnya.');
   const part = Math.max(0, int(body.part, 0));
   const [meta, data] = await db.run([
     { sql: 'SELECT size, type, parts, complete FROM blob_meta WHERE key = ?', args: [key] },
@@ -1134,9 +1497,11 @@ async function blobDel(db, req, body) {
   const ctx = rules.makeCtx(user);
   const prefix = str(body.prefix, 240);
   if (prefix) {
-    if (!/^(music|cap):[A-Za-z0-9_.:-]*$/.test(prefix)) throw bad('Prefix tidak valid.');
-    const pol = blobPolicy(ctx, prefix + 'x');
+    if (!/^(music|cap|wb):[A-Za-z0-9_.:-]*$/.test(prefix)) throw bad('Prefix tidak valid.');
+    // Prefix whiteboard minimal satu kelas ("wb:<kelas>:"); diuji dengan berkas contoh di bawahnya.
+    const pol = blobPolicy(ctx, prefix.startsWith('wb:') ? (/^wb:[^:]+:$/.test(prefix) ? prefix + 'x:x' : prefix + 'x') : prefix + 'x');
     if (!pol || !pol.del || (prefix.startsWith('cap:') && !/^cap:[^:]+:/.test(prefix) && !ctx.isAdmin)) throw forbidden('Anda tidak berhak menghapus berkas ini.');
+    if (pol.wb && !(await wbAccess(db, user, ctx, pol.wb, true))) throw forbidden('Anda tidak berhak menghapus berkas whiteboard kelas ini.');
     const end = prefix.slice(0, -1) + String.fromCharCode(prefix.charCodeAt(prefix.length - 1) + 1);
     await db.atomic([
       { sql: 'DELETE FROM blobs WHERE key >= ? AND key < ?', args: [prefix, end] },
@@ -1147,6 +1512,7 @@ async function blobDel(db, req, body) {
   const key = str(body.key, 240);
   const pol = blobPolicy(ctx, key);
   if (!pol || !pol.del) throw forbidden('Anda tidak berhak menghapus berkas ini.');
+  if (pol.wb && !(await wbAccess(db, user, ctx, pol.wb, true))) throw forbidden('Anda tidak berhak menghapus berkas whiteboard kelas ini.');
   await db.atomic([
     { sql: 'DELETE FROM blobs WHERE key = ?', args: [key] },
     { sql: 'DELETE FROM blob_meta WHERE key = ?', args: [key] }
@@ -1306,7 +1672,7 @@ async function agentProxy(db, req, body) {
 }
 
 module.exports = {
-  HttpError, health, publicNews, login, quizAnswer, register, logout, verify, sync,
+  HttpError, health, publicNews, login, quizAnswer, register, logout, verify, sync, pwVault, sessionReview, gamiReset,
   blobPut, blobGet, blobDel, aiProxy, aiModels, agentProxy, pushKey, pushSubscribe, pushTest,
   _internals: { normalizeChanges, mergeChange, viewSig, publicUser, pruneAiChats }
 };

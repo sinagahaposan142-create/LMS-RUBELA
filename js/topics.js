@@ -105,7 +105,8 @@
   }
 
   /** Data yang memakai sebuah materi/sub materi. */
-  const REFS = [['lms_questions', 'soal'], ['lms_materials', 'materi kelas'], ['lms_modules', 'modul']];
+  const REFS = [['lms_questions', 'soal'], ['lms_materials', 'materi kelas'], ['lms_modules', 'modul'],
+    ['lms_material_plans', 'rencana materi'], ['lms_class_plans', 'rencana kelas']];
   function readKey(k) { try { const v = JSON.parse(localStorage.getItem(k) || '[]'); return Array.isArray(v) ? v : []; } catch (e) { return []; } }
   function usage(id) {
     const ids = new Set([id].concat(subsOf(id).map(s => s.id)));
@@ -257,7 +258,7 @@
    */
   function bindPicker(root, o) {
     const box = root.querySelector('[data-tp-pick]');
-    if (!box) return { get: () => ({ topicId: null, subtopicId: null }), setSubtest: () => {} };
+    if (!box) return { get: () => ({ topicId: null, subtopicId: null }), set: () => {}, setSubtest: () => {} };
     const tSel = box.querySelector('[data-tp-topic]');
     const sSel = box.querySelector('[data-tp-sub]');
     const newBox = box.querySelector('[data-tp-new]');
@@ -326,6 +327,11 @@
     paint();
     return {
       get: () => Object.assign({}, val),
+      /** Pilih materi/sub materi dari luar (mis. pemilih Rencana Materi), tanpa memicu onChange. */
+      set(v) {
+        val = sanitizeRef(subtest, v && v.topicId, v && v.subtopicId);
+        if (creating) closeNew(); else paint();
+      },
       setSubtest(s) {
         if (s === subtest) return;
         subtest = s;
@@ -388,7 +394,8 @@
     let added = 0;
     (global.DB ? DB.SUBTESTS : []).forEach(st => {
       if (subtestName && st.name !== subtestName) return;
-      (DEFAULTS[st.code] || []).forEach(([tn, subs]) => {
+      // Varian memakai daftar materi induknya (LBI Saintek/Soshum ← Literasi Bahasa Indonesia).
+      (DEFAULTS[st.code] || DEFAULTS[st.variantOf] || []).forEach(([tn, subs]) => {
         const before = load().length;
         resolveNames(st.name, tn, '', actor);
         subs.forEach(sn => resolveNames(st.name, tn, sn, actor));
@@ -478,7 +485,7 @@
       const st = DB.subtestByName(active);
       host.innerHTML = `
         <p class="muted small tp-intro">Kelompokkan soal per <strong>materi</strong> dan <strong>sub materi</strong>. Dipakai untuk memfilter Bank Soal,
-          menyusun ujian khusus materi tertentu, dan melihat penguasaan siswa per materi.</p>
+          menyusun ujian khusus materi tertentu, dan melihat penguasaan mentee per materi.</p>
         <div class="tp-subtabs" role="tablist" aria-label="Subtest">
           ${DB.SUBTESTS.map(s => `<button type="button" role="tab" aria-selected="${s.name === active}" class="tp-subtab ${s.name === active ? 'is-on' : ''}" data-tp-st="${esc(s.name)}">${esc(s.short)}
             <span class="tp-count">${topicsOf(s.name).length}</span></button>`).join('')}
