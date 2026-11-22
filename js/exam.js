@@ -26,20 +26,18 @@
   let audioCtx = null;
   let micRaf = null;
   let proctorPip = null;
-  let lockEl = null;
-  const listeners = [];
+  let saver = null;            // SafeSave.autosave: jurnal per detik selama ujian
+  let statusOff = null;        // indikator & bilah sinyal putus
+  let netOff = null;
 
   /* ===== Penjaga pelanggaran =====
    * suppressUntil: selama tenggang ini, perubahan fokus/layar penuh yang
    * kita sebabkan sendiri tidak dihitung sebagai pelanggaran.
    */
-  const Guard = {
-    armed: false,
-    suppressUntil: 0,
-    intentionalExit: false,
-    suppress(ms) { this.suppressUntil = Date.now() + (ms == null ? 1500 : ms); },
-    get suppressed() { return Date.now() < this.suppressUntil; }
-  };
+  // Status penjaga dibagikan dengan js/exam-guard.js (dipakai juga Game Battle, Arena, dan Tugas).
+  const Guard = ExamGuard.state;
+  let guard = null;
+
 
   function stopMedia() {
     if (micRaf) { cancelAnimationFrame(micRaf); micRaf = null; }
@@ -53,20 +51,14 @@
     if (proctorPip) { proctorPip.remove(); proctorPip = null; }
   }
 
-  function detachListeners() {
-    listeners.forEach(({ target, type, fn, opts }) => target.removeEventListener(type, fn, opts));
-    listeners.length = 0;
-  }
-  function on(target, type, fn, opts) {
-    target.addEventListener(type, fn, opts);
-    listeners.push({ target, type, fn, opts });
-  }
 
   function cleanup() {
     Guard.armed = false;
     stopMedia();
-    detachListeners();
-    if (lockEl) { lockEl.remove(); lockEl = null; }
+    if (saver) { saver.stop(); saver = null; }
+    if (statusOff) { statusOff(); statusOff = null; }
+    if (netOff) { netOff(); netOff = null; }
+    if (guard) { guard.stop({ keepFullscreen: true }); guard = null; }
     document.body.classList.remove('exam-mode', 'exam-nocopy', 'exam-blurred');
   }
 
@@ -142,13 +134,47 @@
       UI.toast('Ujian ini belum memiliki soal.', 'error');
       return;
     }
+    // Jawaban yang tersimpan di perangkat tetapi belum sampai server (tab tertutup saat offline).
+    if (global.SafeSave) SafeSave.recover('cbt');
     const existing = DB.getCbtAttemptByStudent(cbt.id, user.id);
     if (existing && existing.submittedAt) {
       showResult(cbt, existing);
       return;
     }
-    renderIntro(cbt, user, sections, existing, onFinish);
+    renderIntro(cbt, user, existing ? DB.attemptSections(cbt, existing) : sections, existing, onFinish);
   }
+
+  /* =====================================================================
+   * Pemulihan jurnal perangkat (js/safe-save.js)
+   * Jurnal = salinan lengkap attempt yang ditulis tiap detik selama ujian.
+   * Hanya kolom milik peserta yang diterapkan ulang; nilai tutor tidak disentuh.
+   * ===================================================================*/
+  const OWN_FIELDS = ['answers', 'currentSection', 'sectionDeadlines', 'sectionScores', 'violations', 'net', 'extAppliedAt'];
+  const FINAL_FIELDS = ['score', 'correctCount', 'totalCount', 'submittedAt'];
+  function restoreAttempt(entry) {
+    const j = entry.data;
+    if (!j || typeof j !== 'object' || !j.id || !j.cbtId || !j.studentId) return 'drop';
+    if (!DB.getCbt(j.cbtId)) return 'drop';
+    const cur = DB.getCbtAttempts().find(a => a.id === j.id);
+    if (!cur) {
+      // Attempt belum pernah sampai server: buat lagi, kecuali sudah ada percobaan lain.
+      if (DB.getCbtAttemptByStudent(j.cbtId, j.studentId)) return 'drop';
+      DB.addCbtAttempt(JSON.parse(JSON.stringify(j)));
+      return j.submittedAt ? 'synced' : 'keep';
+    }
+    if (cur.submittedAt && !j.submittedAt) return 'drop';
+    const savedCur = (cur.net && Number(cur.net.savedAt)) || 0;
+    const savedJ = (j.net && Number(j.net.savedAt)) || 0;
+    if (savedJ > savedCur) {
+      const patch = {};
+      OWN_FIELDS.forEach(f => { if (j[f] !== undefined) patch[f] = j[f]; });
+      if (j.submittedAt && !cur.submittedAt) FINAL_FIELDS.forEach(f => { if (j[f] !== undefined) patch[f] = j[f]; });
+      DB.updateCbtAttempt(j.id, patch);
+      if (patch.submittedAt && global.Scoring) { try { Scoring.recomputeCbt(j.cbtId); } catch (e) { /* skor dihitung ulang saat hasil dibuka */ } }
+    }
+    return j.submittedAt || cur.submittedAt ? 'synced' : 'keep';
+  }
+  if (global.SafeSave) SafeSave.registerRecovery('cbt', restoreAttempt);
 
   /** Gabungkan pengaturan keamanan ujian dengan bawaan sistem. */
   function secOf(cbt) {
@@ -171,14 +197,20 @@
   /* =====================================================================
    * 1) Halaman pembuka
    * ===================================================================*/
+  /** @param sections  bagian ujian yang dikerjakan peserta (DB.attemptSections) */
   function renderIntro(cbt, user, sections, existing, onFinish) {
     const content = document.getElementById('content');
     const totalQ = sections.reduce((n, s) => n + s.questionIds.length, 0);
     const totalMin = sections.reduce((n, s) => n + secMinutes(s, cbt), 0);
     const sec = secOf(cbt);
     const now = Date.now();
-    const notOpen = now < cbt.startAt;
-    const closed = now > cbt.endAt;
+    // Jadwal efektif mentee ini (ujian susulan / tambahan waktu dari admin atau tutor).
+    const win = DB.cbtWindowFor(cbt, user.id);
+    const notOpen = now < win.startAt;
+    const closed = now > win.endAt;
+    const extNote = win.ext ? (win.ext.kind === 'susulan'
+      ? `<div class="alert alert-info ex-ext">🗓️ <strong>Ujian susulan</strong> untukmu: ${UI.fmtDateTime(win.startAt)} s.d. ${UI.fmtDateTime(win.endAt)}.${win.ext.reason ? ' ' + UI.esc(win.ext.reason) : ''}</div>`
+      : `<div class="alert alert-info ex-ext">⏱️ <strong>Tambahan waktu ${Number(win.ext.minutes) || 0} menit</strong> untuk bagian yang sedang kamu kerjakan. Berlaku sampai ${UI.fmtDateTime(win.endAt)}.${win.ext.reason ? ' ' + UI.esc(win.ext.reason) : ''}</div>`) : '';
 
     const rules = [
       sec.requireCamera && '<strong>Kamera wajib aktif.</strong> Pratinjau kamera tampil di sudut layar selama ujian.',
@@ -206,7 +238,7 @@
             <div class="emi"><div class="k">Jumlah Soal</div><div class="v">${totalQ} soal</div></div>
             <div class="emi"><div class="k">Total Durasi</div><div class="v">${totalMin} menit</div></div>
             <div class="emi"><div class="k">Bagian</div><div class="v">${sections.length} subtest</div></div>
-            <div class="emi"><div class="k">Ditutup</div><div class="v">${UI.fmtDateTime(cbt.endAt)}</div></div>
+            <div class="emi"><div class="k">Ditutup</div><div class="v">${UI.fmtDateTime(win.endAt)}</div></div>
           </div>
         </section>
 
@@ -215,12 +247,13 @@
           <div class="sec-list">
             ${sections.map((s, i) => {
               const st = DB.subtestByName(s.subtest);
+              const parts = DB.sectionPartCounts(s);
               return `<div class="sec-row">
-                <div class="sr-ord">${i + 1}</div>
-                <div class="sr-nm">${st ? st.icon : '📘'} ${UI.esc(s.subtest)}
-                  <div class="sr-meta">${s.questionIds.length} soal • ${secMinutes(s, cbt)} menit</div>
-                </div>
-              </div>`;
+                  <div class="sr-ord">${i + 1}</div>
+                  <div class="sr-nm">${st ? st.icon : '📘'} ${UI.esc(st ? st.name : s.subtest)}
+                    <div class="sr-meta">${s.questionIds.length} soal • ${secMinutes(s, cbt)} menit${parts.length ? ` • wajib: ${parts.map(pt => `${UI.esc(pt.label)} ${pt.n} soal`).join(' + ')}` : ''}</div>
+                  </div>
+                </div>`;
             }).join('')}
           </div>
         </div>
@@ -235,8 +268,9 @@
           </div>
         </div>` : ''}
 
+        ${extNote}
         <div class="card" style="text-align:center;">
-          ${notOpen ? `<div class="alert alert-warning">Ujian belum dibuka. Dibuka pada ${UI.fmtDateTime(cbt.startAt)}.</div>`
+          ${notOpen ? `<div class="alert alert-warning">Ujian belum dibuka. Dibuka pada ${UI.fmtDateTime(win.startAt)}.</div>`
             : closed ? '<div class="alert alert-error">Ujian sudah ditutup.</div>'
             : `<button class="btn btn-success" id="exStart" style="padding:12px 28px;font-size:15px;">
                  ${existing ? '▶ Lanjutkan Ujian' : '▶ Mulai Ujian'}
@@ -248,11 +282,8 @@
     document.getElementById('exBack').addEventListener('click', () => Dashboard.navigate('cbt'));
     const startBtn = document.getElementById('exStart');
     if (startBtn) startBtn.addEventListener('click', () => {
-      if (sec.requireCamera || sec.requireMic || sec.requireScreenShare) {
-        renderMediaCheck(cbt, user, sections, existing, onFinish);
-      } else {
-        beginExam(cbt, user, sections, existing, onFinish);
-      }
+      if (sec.requireCamera || sec.requireMic || sec.requireScreenShare) renderMediaCheck(cbt, user, sections, existing, onFinish);
+      else beginExam(cbt, user, sections, existing, onFinish);
     });
     if (global.Effects) Effects.enhance(content);
   }
@@ -317,7 +348,7 @@
 
     document.getElementById('camBack').addEventListener('click', () => {
       stopMedia();
-      renderIntro(cbt, user, sections, existing, onFinish);
+      renderIntro(cbt, user, DB.attemptSections(cbt, existing), existing, onFinish);
     });
 
     const askBtn = document.getElementById('askPerm');
@@ -539,232 +570,89 @@
       attempt = DB.addCbtAttempt({
         cbtId: cbt.id, studentId: user.id, answers: {},
         startedAt: Date.now(), submittedAt: null, score: null,
-        correctCount: null, totalCount: DB.cbtQuestionIds(cbt).length,
+        correctCount: null, totalCount: sections.reduce((n, s) => n + (s.questionIds || []).length, 0),
         currentSection: 0, sectionScores: [], violations: []
       });
     }
     const answers = Object.assign({}, attempt.answers || {});
     let sectionIndex = Math.min(attempt.currentSection || 0, sections.length - 1);
     const sectionDeadlines = Object.assign({}, attempt.sectionDeadlines || {});
+    // Tambahan waktu dari admin/tutor: bagian yang sedang dikerjakan mendapat `minutes` menit
+    // terhitung dari saat dilanjutkan. Dipakai sekali per pemberian (extAppliedAt).
+    const ext = DB.cbtExtension(cbt, user.id);
+    if (ext && ext.kind === 'waktu' && Number(ext.at) > (Number(attempt.extAppliedAt) || 0) && Date.now() <= Number(ext.endAt)) {
+      sectionDeadlines[sectionIndex] = Date.now() + (Number(ext.minutes) || 0) * 60000;
+      attempt = DB.updateCbtAttempt(attempt.id, { sectionDeadlines, extAppliedAt: Number(ext.at) }) || attempt;
+      UI.toast(`Tambahan waktu ${ext.minutes} menit aktif untuk bagian ini.`, 'success');
+    }
     let sectionDeadline = 0;
     let timer = null;
 
-    Guard.armed = true;
-    Guard.suppress(2500);       // tenggang saat ujian baru dibuka
-    document.body.classList.add('exam-mode');
-
-    /* ---- Lapis keamanan ---- */
-    if (sec.blockCopy) enableAntiCopy();
-    if (sec.blockScreenshot) enableAntiScreenshot();
-    if (mediaStream) attachPip(sec);
-    if (sec.fullscreen) requestFullscreen();
-    watchFullscreen();
-    if (sec.blockTabSwitch) watchFocus();
-    if (screenStream) watchScreenShare();
-    watchNavigation();
-
-    paintSection();
-
-    /* =================== Keamanan =================== */
-    function requestFullscreen() {
-      const el = document.documentElement;
-      const fn = el.requestFullscreen || el.webkitRequestFullscreen || el.msRequestFullscreen;
-      if (!fn) return;
-      Guard.suppress(1800);
-      try {
-        const p = fn.call(el);
-        if (p && p.catch) p.catch(() => { /* butuh gestur pengguna */ });
-      } catch (e) { /* diabaikan */ }
-    }
-
-    function watchFullscreen() {
-      on(document, 'fullscreenchange', () => {
-        if (!Guard.armed) return;
-        const inFs = !!(document.fullscreenElement || document.webkitFullscreenElement);
-        if (inFs) { hideLock(); return; }
-        if (Guard.intentionalExit || Guard.suppressed) return;   // bukan pelanggaran
-        if (!sec.fullscreen) return;
-        logViolation('Keluar dari mode layar penuh');
-        if (sec.lockScreen) showLock('Ujian keluar dari mode layar penuh.',
-          'Klik tombol di bawah untuk kembali ke layar penuh dan melanjutkan ujian.');
-      });
-    }
-
-    function watchFocus() {
-      on(document, 'visibilitychange', () => {
-        if (!Guard.armed || Guard.suppressed) return;
-        if (document.hidden) {
-          logViolation('Meninggalkan halaman ujian (pindah tab/aplikasi)');
-          // Samarkan konten: tangkapan layar saat tak fokus tidak berguna
-          document.body.classList.add('exam-blurred');
-          if (sec.lockScreen) showLock('Anda meninggalkan halaman ujian.',
-            'Kembali ke ujian untuk melanjutkan. Kejadian ini tercatat oleh pengawas.');
-        } else {
-          document.body.classList.remove('exam-blurred');
-        }
-      });
-      on(global, 'blur', () => {
-        if (!Guard.armed || Guard.suppressed) return;
-        document.body.classList.add('exam-blurred');
-      });
-      on(global, 'focus', () => {
-        document.body.classList.remove('exam-blurred');
-      });
-    }
-
-    function watchScreenShare() {
-      const track = screenStream && screenStream.getVideoTracks()[0];
-      if (!track) return;
-      track.addEventListener('ended', () => {
-        if (!Guard.armed) return;
-        logViolation('Berbagi layar dihentikan');
-        if (sec.lockScreen) showLock('Berbagi layar telah dihentikan.',
-          'Ujian ini mewajibkan berbagi layar. Mulai ulang berbagi layar untuk melanjutkan.', 'rescreen');
-      });
-    }
-
-    function watchNavigation() {
-      // Peringatkan bila mencoba menutup / memuat ulang halaman ujian
-      on(global, 'beforeunload', (e) => {
-        if (!Guard.armed) return;
-        e.preventDefault();
-        e.returnValue = 'Ujian masih berlangsung. Yakin ingin keluar?';
-        return e.returnValue;
-      });
-    }
-
-    function enableAntiCopy() {
-      document.body.classList.add('exam-nocopy');
-      const block = (e) => {
-        // Input jawaban tetap boleh diketik & dipilih
-        if (e.target.closest && e.target.closest('input, textarea, select, [contenteditable="true"]')) return;
-        e.preventDefault();
-        return false;
+    /* ---- Simpan aman per detik + riwayat koneksi attempt ini ---- */
+    const netBase = Object.assign({ drops: 0, offlineMs: 0, lastDropAt: 0 }, attempt.net || {});
+    const net0 = global.SafeSave ? SafeSave.net() : null;
+    function netInfo() {
+      const n = global.SafeSave ? SafeSave.net() : null;
+      if (!n || !net0) return Object.assign({}, netBase, { savedAt: Date.now() });
+      return {
+        drops: netBase.drops + Math.max(0, n.drops - net0.drops),
+        offlineMs: netBase.offlineMs + Math.max(0, n.offlineMs - net0.offlineMs),
+        lastDropAt: n.lastDropAt > net0.lastDropAt ? n.lastDropAt : netBase.lastDropAt,
+        offline: !n.online,
+        savedAt: Date.now()
       };
-      on(document, 'contextmenu', block);
-      on(document, 'selectstart', block);
-      on(document, 'dragstart', block);
-      on(document, 'copy', (e) => {
-        if (e.target.closest && e.target.closest('input, textarea')) return;
-        e.preventDefault();
-        try { e.clipboardData.setData('text/plain', ''); } catch (err) { /* noop */ }
-        logViolation('Mencoba menyalin isi soal');
-        flashWarn('Menyalin soal tidak diizinkan.');
-      });
-      on(document, 'cut', (e) => {
-        if (e.target.closest && e.target.closest('input, textarea')) return;
-        e.preventDefault();
-      });
     }
+    if (saver) saver.stop();
+    if (statusOff) statusOff();
+    if (netOff) netOff();
+    saver = global.SafeSave ? SafeSave.autosave({
+      scope: 'cbt', id: attempt.id,
+      read: () => {
+        const cur = DB.getCbtAttempts().find(a => a.id === attempt.id);
+        return cur ? JSON.parse(JSON.stringify(cur)) : null;
+      }
+    }) : null;
+    // Putus/sambung tercatat di attempt sehingga pengawas melihat riwayatnya.
+    netOff = global.SafeSave ? SafeSave.onNet(() => { if (Guard.armed) persist(true); }) : null;
 
-    function enableAntiScreenshot() {
-      on(document, 'keyup', (e) => {
-        if (!Guard.armed) return;
-        if (e.key === 'PrintScreen' || e.code === 'PrintScreen') {
-          clearClipboard();
-          logViolation('Menekan tombol Print Screen');
-          flashWarn('Tangkapan layar tidak diizinkan. Kejadian ini dicatat.');
-        }
-      });
-      on(document, 'keydown', (e) => {
-        if (!Guard.armed) return;
-        const k = (e.key || '').toLowerCase();
-        const ctrl = e.ctrlKey || e.metaKey;
-        // Pintasan devtools & simpan/cetak halaman
-        const devtools = (e.key === 'F12') ||
-          (ctrl && e.shiftKey && ['i', 'j', 'c'].includes(k));
-        const saveOrPrint = ctrl && ['s', 'p', 'u'].includes(k);
-        const selectAll = ctrl && ['a', 'c', 'x'].includes(k) &&
-          !(e.target.closest && e.target.closest('input, textarea'));
-        if (devtools || saveOrPrint) {
-          e.preventDefault();
-          logViolation(devtools ? 'Mencoba membuka alat pengembang' : 'Mencoba menyimpan/mencetak halaman ujian');
-          flashWarn('Tindakan ini diblokir selama ujian.');
-          return false;
-        }
-        if (selectAll) { e.preventDefault(); return false; }
-        // Windows: Win+Shift+S (Snipping Tool)
-        if (e.shiftKey && k === 's' && e.metaKey) {
-          logViolation('Mencoba tangkapan layar (Win+Shift+S)');
-          flashWarn('Tangkapan layar dicatat oleh pengawas.');
-        }
-      });
-    }
-
-    function clearClipboard() {
-      try {
-        if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText('');
-      } catch (e) { /* butuh izin; diabaikan */ }
-    }
-
-    /* ---- Overlay kunci ujian ---- */
-    function showLock(title, body, mode) {
-      if (lockEl) lockEl.remove();
-      lockEl = document.createElement('div');
-      lockEl.className = 'exam-lock';
-      lockEl.innerHTML = `
-        <div class="el-box">
-          <div class="el-ic">🔒</div>
-          <h3>${UI.esc(title)}</h3>
-          <p>${UI.esc(body)}</p>
-          <button class="btn btn-success" id="elResume">
-            ${mode === 'rescreen' ? '🖥️ Mulai Berbagi Layar Lagi' : '↩ Lanjutkan Ujian'}
-          </button>
-          <p class="el-note">Waktu ujian tetap berjalan selama layar terkunci.</p>
-        </div>`;
-      document.body.appendChild(lockEl);
-      document.getElementById('elResume').addEventListener('click', async () => {
-        Guard.suppress(1800);
-        if (mode === 'rescreen') {
-          try {
-            screenStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
-            watchScreenShare();
-          } catch (e) {
-            flashWarn('Berbagi layar masih belum aktif.');
-            return;
-          }
-        }
-        if (sec.fullscreen) requestFullscreen();
-        hideLock();
-      });
-    }
-    function hideLock() {
-      if (lockEl) { lockEl.remove(); lockEl = null; }
-      document.body.classList.remove('exam-blurred');
-    }
-
-    /* ---- Pencatatan pelanggaran ---- */
-    function logViolation(type) {
-      DB.addCbtViolation(attempt.id, { type });
-      const fresh = DB.getCbtAttempts().find(a => a.id === attempt.id);
-      const count = fresh ? (fresh.violations || []).length : 0;
-      const max = sec.maxViolations || 3;
-      showViolationBanner(count >= max
-        ? `⚠️ Peringatan keras! ${count} pelanggaran tercatat dan dilaporkan ke pengawas.`
-        : `⚠️ Terdeteksi: ${type}. Pelanggaran ${count}/${max}.`);
-      if (count === max) {
+    /* ---- Lapis keamanan (js/exam-guard.js) ---- */
+    const maxVio = Math.max(1, Number(sec.maxViolations) || 3);
+    guard = ExamGuard.start({
+      title: 'ujian', bodyClass: false, initialCount: (attempt.violations || []).length,
+      sec: { fullscreen: !!sec.fullscreen, blockTabSwitch: sec.blockTabSwitch !== false, blockCopy: sec.blockCopy !== false,
+        blockScreenshot: sec.blockScreenshot !== false, lockScreen: sec.lockScreen !== false, maxViolations: maxVio },
+      onViolation: (type) => DB.addCbtViolation(attempt.id, { type }),
+      onLimit: (count) => {
         const admins = DB.getUsers().filter(u => u.role === 'admin').map(u => u.id);
         const cids = (cbt.courseIds && cbt.courseIds.length) ? cbt.courseIds : (cbt.courseId ? [cbt.courseId] : []);
         const teachers = cids.flatMap(id => DB.courseTeacherIds(DB.getCourse(id)));
         DB.notifyUsers([...new Set([...admins, ...teachers])], {
-          type: 'cbt', icon: '🚨',
-          title: 'Pelanggaran ujian terdeteksi',
-          body: `${user.name} mencatat ${count} pelanggaran pada ujian ${cbt.title}.`,
-          link: 'admin-cbt'
+          type: 'cbt', icon: '🚨', title: 'Pelanggaran ujian terdeteksi',
+          body: `${user.name} mencatat ${count} pelanggaran pada ujian ${cbt.title}.`, link: 'admin-cbt'
         });
+      },
+      onResume: async (mode) => {
+        if (mode !== 'rescreen') return true;
+        try { screenStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false }); watchScreenShare(); return true; }
+        catch (e) { return false; }
       }
-    }
+    });
+    if (mediaStream) attachPip(sec);
+    if (screenStream) watchScreenShare();
 
-    function showViolationBanner(text) {
-      const old = document.querySelector('.vio-banner');
-      if (old) old.remove();
-      const b = document.createElement('div');
-      b.className = 'vio-banner';
-      b.textContent = text;
-      document.body.appendChild(b);
-      setTimeout(() => b.remove(), 4200);
+    paintSection();
+
+    /* =================== Keamanan: berbagi layar =================== */
+    function watchScreenShare() {
+      const track = screenStream && screenStream.getVideoTracks()[0];
+      if (!track) return;
+      track.addEventListener('ended', () => {
+        if (!Guard.armed || !guard) return;
+        guard.violation('Berbagi layar dihentikan');
+        if (sec.lockScreen) guard.lock('Berbagi layar telah dihentikan.', 'Ujian ini mewajibkan berbagi layar. Mulai ulang berbagi layar untuk melanjutkan.', 'rescreen');
+      });
     }
-    function flashWarn(text) { showViolationBanner('🚫 ' + text); }
+    const requestFullscreen = () => ExamGuard.requestFullscreen();
 
     /* ---- Kamera menempel ---- */
     function attachPip(secCfg) {
@@ -794,7 +682,8 @@
       const content = document.getElementById('content');
       const section = sections[sectionIndex];
       const st = DB.subtestByName(section.subtest);
-      const questions = section.questionIds.map(id => DB.getQuestion(id)).filter(Boolean);
+      const questions = DB.orderByPart(section.subtest, section.questionIds.map(id => DB.getQuestion(id)).filter(Boolean));
+      const parts = DB.subtestParts(section.subtest);
       // Deadline per bagian disimpan di attempt. Reload/resume tidak boleh
       // memberikan waktu baru dari awal.
       const persistedDeadline = Number(sectionDeadlines[sectionIndex]);
@@ -802,11 +691,13 @@
       else {
         sectionDeadline = Date.now() + secMinutes(section, cbt) * 60000;
         sectionDeadlines[sectionIndex] = sectionDeadline;
-        DB.updateCbtAttempt(attempt.id, { sectionDeadlines });
+        DB.updateCbtAttempt(attempt.id, { sectionDeadlines, net: netInfo() });
       }
+      if (saver) saver.mark(true);
 
+      const withPassage = !!(global.Passages && questions.some(q => Passages.of(q)));
       content.innerHTML = `
-        <div class="exam-shell">
+        <div class="exam-shell ${withPassage ? 'has-passage' : ''}">
           <div class="exam-secbar">
             ${sections.map((s, i) => {
               const s2 = DB.subtestByName(s.subtest);
@@ -818,22 +709,37 @@
           <div class="cbt-timer">
             <div>
               <strong>Bagian ${sectionIndex + 1}/${sections.length} — ${st ? st.icon + ' ' + UI.esc(st.name) : UI.esc(section.subtest)}</strong>
-              <div class="muted small">${questions.length} soal • ${secMinutes(section, cbt)} menit • ${UI.esc(cbt.title)}</div>
+              <div class="muted small">${questions.length} soal • ${secMinutes(section, cbt)} menit • ${UI.esc(cbt.title)}${parts.length ? ` • wajib: ${DB.sectionPartCounts(section).map(pt => UI.esc(pt.label)).join(' + ')}` : ''}</div>
             </div>
-            <div class="time" id="exTime">--:--</div>
+            <div class="cbt-timer-side">
+              <span id="exNet" role="status"></span>
+              <div class="time" id="exTime">--:--</div>
+            </div>
           </div>
 
           <div class="card">
             <div class="card-header"><h3>Navigasi Soal</h3>
               <span class="muted small" id="exProgress">Terjawab 0/${questions.length}</span>
             </div>
-            <div class="q-nav" id="exNav">
+            ${parts.length ? `<div class="q-nav-parts" id="exNav">${(() => {
+              // Navigasi per bagian wajib (Saintek / Soshum): nomor tetap berurutan.
+              const groups = [];
+              questions.forEach((q, i) => {
+                const key = DB.questionPart(q);
+                let g = groups[groups.length - 1];
+                if (!g || g.key !== key) { g = { key, label: (parts.find(pt => pt.key === key) || {}).label || 'Belum ditandai', idx: [] }; groups.push(g); }
+                g.idx.push(i);
+              });
+              return groups.map(g => `<div class="q-nav-part"><span class="q-nav-part-h">${UI.esc(g.label)} <small>${g.idx.length} soal</small></span>
+                <div class="q-nav">${g.idx.map(i => `<button type="button" data-jump="${i}">${i + 1}</button>`).join('')}</div></div>`).join('');
+            })()}</div>`
+            : `<div class="q-nav" id="exNav">
               ${questions.map((_, i) => `<button type="button" data-jump="${i}">${i + 1}</button>`).join('')}
-            </div>
+            </div>`}
           </div>
 
           <div id="exQuestions">
-            ${questions.map((q, i) => questionBlock(q, i)).join('')}
+            ${withPassage ? Passages.layoutHtml(questions, questionBlock) : questions.map((q, i) => questionBlock(q, i)).join('')}
           </div>
 
           <div class="card" style="text-align:center;">
@@ -849,6 +755,9 @@
         </div>`;
 
       bindQuestions(questions);
+      if (withPassage) Passages.bindLayout(document.getElementById('exQuestions'));
+      if (statusOff) statusOff();
+      statusOff = global.SafeSave ? SafeSave.mountStatus(document.getElementById('exNet'), { banner: true }) : null;
 
       document.getElementById('exNextSection').addEventListener('click', async () => {
         const unanswered = questions.filter(q => !isAnswered(q, answers[q.id])).length;
@@ -995,6 +904,7 @@
             <span class="qc-chip sub">${st ? st.icon : '📘'} ${UI.esc(st ? st.short : (q.subject || 'Umum'))}</span>
             <span class="qc-chip type">${UI.esc(f)}</span>
             <span class="qc-chip d-${UI.esc((q.difficulty || 'sedang').toLowerCase())}">${UI.esc((q.difficulty || 'sedang').toUpperCase())}</span>
+            ${partChip(q)}
           </div>
           <div class="q-text"><span class="q-num">${i + 1}</span><span class="rt-content">${RichText.render(q.text)}</span></div>
           ${body}
@@ -1004,7 +914,8 @@
     /* ---- Pengikatan jawaban ---- */
     function bindQuestions(questions) {
       const content = document.getElementById('content');
-      const save = () => { persist(); refreshProgress(questions); };
+      // Pilihan langsung dijurnal; ketikan dijurnal tiap detik oleh SafeSave.
+      const save = (typing) => { persist(!typing); refreshProgress(questions); };
 
       // Pilihan tunggal
       content.querySelectorAll('[data-single]').forEach(el => el.addEventListener('click', (e) => {
@@ -1038,11 +949,11 @@
       // Esai & isian singkat
       content.querySelectorAll('[data-essay]').forEach(ta => ta.addEventListener('input', () => {
         answers[questions[Number(ta.dataset.essay)].id] = ta.value;
-        save();
+        save(true);
       }));
       content.querySelectorAll('[data-short]').forEach(inp => inp.addEventListener('input', () => {
         answers[questions[Number(inp.dataset.short)].id] = inp.value;
-        save();
+        save(true);
       }));
 
       // Majemuk kompleks (kolom kustom): simpan indeks kolom
@@ -1106,40 +1017,24 @@
       }));
     }
 
-    function persist() {
-      DB.updateCbtAttempt(attempt.id, { answers, currentSection: sectionIndex, sectionDeadlines });
+    /** immediate: tulis jurnal perangkat sekarang (pilihan), bukan menunggu detik berikutnya (ketikan). */
+    function persist(immediate) {
+      DB.updateCbtAttempt(attempt.id, { answers, currentSection: sectionIndex, sectionDeadlines, net: netInfo() });
+      if (saver) saver.mark(immediate);
     }
 
     /** Nilai bagian aktif, lalu lanjut atau kirim. */
     function advance() {
       if (timer) clearInterval(timer);
       const section = sections[sectionIndex];
-      const questions = section.questionIds.map(id => DB.getQuestion(id)).filter(Boolean);
-
-      let correct = 0, scorable = 0, essays = 0;
-      questions.forEach(q => {
-        const g = gradeQuestion(q, answers[q.id]);
-        if (!g.auto) { essays++; return; }
-        scorable++;
-        if (g.correct) correct++;
-      });
-      let score = scorable ? Math.round((correct / scorable) * 100) : 0;
-      // Poin Manual: persentase bagian dihitung dari poin, bukan jumlah benar.
-      let pts = null;
-      if (global.Scoring && Scoring.usesPoints(cbt)) {
-        pts = (Scoring.computePoints(cbt, answers, null).sections || []).find(x => x.subtest === section.subtest) || null;
-        if (pts) score = Math.round(pts.percent);
-      }
-
       const fresh = DB.getCbtAttempts().find(a => a.id === attempt.id) || attempt;
       const sectionScores = (fresh.sectionScores || []).filter(s => s.subtest !== section.subtest);
-      sectionScores.push(Object.assign({
-        subtest: section.subtest, correct, total: scorable, score, essayCount: essays
-      }, pts ? { points: pts.earned, maxPoints: pts.max } : {}));
+      sectionScores.push(scoreSection(cbt, section, answers, attempt));
 
       if (sectionIndex < sections.length - 1) {
         sectionIndex++;
-        DB.updateCbtAttempt(attempt.id, { answers, sectionScores, currentSection: sectionIndex, sectionDeadlines });
+        DB.updateCbtAttempt(attempt.id, { answers, sectionScores, currentSection: sectionIndex, sectionDeadlines, net: netInfo() });
+        if (saver) saver.mark(true);
         UI.toast(`Bagian selesai. Lanjut ke bagian ${sectionIndex + 1}.`, 'success');
         window.scrollTo({ top: 0, behavior: 'smooth' });
         // Pastikan tetap layar penuh setelah pindah bagian
@@ -1152,22 +1047,15 @@
     }
 
     function submitAll(sectionScores) {
-      const allQ = sections.flatMap(s => s.questionIds).map(id => DB.getQuestion(id)).filter(Boolean);
-      let correct = 0, scorable = 0;
-      allQ.forEach(q => {
-        const g = gradeQuestion(q, answers[q.id]);
-        if (!g.auto) return;
-        scorable++;
-        if (g.correct) correct++;
-      });
-      let score = scorable ? Math.round((correct / scorable) * 100) : 0;
-      // Poin Manual: skor legacy 0–100 = persentase poin (esai menunggu dihitung 0 sampai dinilai).
-      if (global.Scoring && Scoring.usesPoints(cbt)) score = Math.round(Scoring.computePoints(cbt, answers, null).percent);
+      const { correct, scorable, score } = scoreTotal(cbt, sections, answers, attempt);
 
       DB.updateCbtAttempt(attempt.id, {
         answers, score, correctCount: correct, totalCount: scorable,
-        sectionScores, sectionDeadlines, currentSection: sections.length, submittedAt: Date.now()
+        sectionScores, sectionDeadlines, currentSection: sections.length, submittedAt: Date.now(), net: netInfo()
       });
+      // Jurnal akhir ditulis sekarang; dihapus setelah server mengonfirmasi kiriman.
+      if (saver) { saver.flush(); saver.stop(); saver = null; }
+      if (global.SafeSave) SafeSave.dropWhenSynced('cbt', attempt.id);
       // Satu peserta baru mengubah estimasi kesulitan item; hitung ulang skor
       // seluruh cohort CBT agar bobot relatif tetap adil dan konsisten.
       if (global.Scoring) Scoring.recomputeCbt(cbt.id);
@@ -1198,13 +1086,77 @@
   }
 
   /* =====================================================================
+   * Penilaian (dipakai saat mentee mengirim dan saat staf mengirim jawaban tersimpan)
+   * ===================================================================*/
+  /** Nilai satu bagian → { subtest, correct, total, score, essayCount, points?, maxPoints? }. */
+  function scoreSection(cbt, section, answers, attempt) {
+    const questions = section.questionIds.map(id => DB.getQuestion(id)).filter(Boolean);
+    let correct = 0, scorable = 0, essays = 0;
+    questions.forEach(q => {
+      const g = gradeQuestion(q, answers[q.id]);
+      if (!g.auto) { essays++; return; }
+      scorable++;
+      if (g.correct) correct++;
+    });
+    let score = scorable ? Math.round((correct / scorable) * 100) : 0;
+    // Poin Manual: persentase bagian dihitung dari poin, bukan jumlah benar.
+    let pts = null;
+    if (global.Scoring && Scoring.usesPoints(cbt)) {
+      pts = (Scoring.computePoints(cbt, answers, null, attempt).sections || []).find(x => x.subtest === section.subtest) || null;
+      if (pts) score = Math.round(pts.percent);
+    }
+    const parts = DB.partScores(section.subtest, questions, q => gradeQuestion(q, answers[q.id]));
+    return Object.assign({ subtest: section.subtest, correct, total: scorable, score, essayCount: essays }, pts ? { points: pts.earned, maxPoints: pts.max } : {}, parts.length ? { parts } : {});
+  }
+  /** Nilai seluruh ujian → { correct, scorable, score }. */
+  function scoreTotal(cbt, sections, answers, attempt) {
+    const allQ = sections.flatMap(s => s.questionIds).map(id => DB.getQuestion(id)).filter(Boolean);
+    let correct = 0, scorable = 0;
+    allQ.forEach(q => {
+      const g = gradeQuestion(q, answers[q.id]);
+      if (!g.auto) return;
+      scorable++;
+      if (g.correct) correct++;
+    });
+    let score = scorable ? Math.round((correct / scorable) * 100) : 0;
+    // Poin Manual: skor legacy 0–100 = persentase poin (esai menunggu dihitung 0 sampai dinilai).
+    if (global.Scoring && Scoring.usesPoints(cbt)) score = Math.round(Scoring.computePoints(cbt, answers, null, attempt).percent);
+    return { correct, scorable, score };
+  }
+  /**
+   * Staf mengirim jawaban yang sudah tersimpan milik mentee yang lupa mengirim / terputus
+   * jaringan. Semua bagian dinilai dari jawaban tersimpan (soal yang belum dijawab = salah).
+   * @returns {object|null} attempt yang sudah terkirim
+   */
+  function finalizeAttempt(cbt, attemptId, actor) {
+    const cur = DB.getCbtAttempts().find(a => a.id === attemptId);
+    if (!cbt || !cur || cur.submittedAt) return null;
+    const sections = DB.attemptSections(cbt, cur);
+    const answers = cur.answers || {};
+    const done = new Map((cur.sectionScores || []).map(x => [x.subtest, x]));
+    const sectionScores = sections.map(sec => done.get(sec.subtest) || scoreSection(cbt, sec, answers, cur));
+    const { correct, scorable, score } = scoreTotal(cbt, sections, answers, cur);
+    const now = Date.now();
+    DB.updateCbtAttempt(cur.id, {
+      score, correctCount: correct, totalCount: scorable, sectionScores, currentSection: sections.length,
+      submittedAt: now, finalizedBy: actor ? actor.id : null, finalizedAt: now
+    });
+    if (global.Scoring) Scoring.recomputeCbt(cbt.id);
+    DB.notifyStudentAndParents(cur.studentId, {
+      type: 'cbt', icon: '📤', title: 'Jawaban ujian dikirimkan',
+      body: `${cbt.title} — jawaban tersimpanmu dikirim oleh ${actor ? actor.name : 'pengawas'} (${correct}/${scorable} benar).`, link: 'cbt'
+    }, { title: 'Jawaban ujian anak dikirimkan pengawas', link: 'anak-nilai' });
+    return DB.getCbtAttempts().find(a => a.id === cur.id) || null;
+  }
+
+  /* =====================================================================
    * 4) Hasil + pembahasan per subtest
    * ===================================================================*/
   function showResult(cbt, attempt) {
     cleanup();
     if (global.Scoring) attempt = Scoring.ensureFresh(attempt);
     const content = document.getElementById('content');
-    const sections = DB.cbtSections(cbt);
+    const sections = DB.attemptSections(cbt, attempt);
     let scores = attempt.sectionScores || [];
     if (!scores.length && attempt.scoring && attempt.scoring.points && attempt.scoring.mode !== 'irt') {
       scores = (attempt.scoring.points.sections || []).map(x => ({ subtest: x.subtest, correct: x.correct, total: x.total, score: Math.round(x.percent), essayCount: x.pending }));
@@ -1233,22 +1185,8 @@
         </div>
 
         <div class="card">
-          <div class="card-header">${UI.secHead('🧪', 'Skor per Subtest', 'Lihat subtest mana yang perlu diperkuat')}</div>
-          ${scores.length === 0 ? '<div class="empty"><div class="empty-icon">📭</div>Tidak ada rincian subtest.</div>'
-            : scores.slice().sort((a, b) => DB.subtestOrder(a.subtest) - DB.subtestOrder(b.subtest)).map(s => {
-              const st = DB.subtestByName(s.subtest);
-              const irt = attempt.scoring && (attempt.scoring.sections || []).find(x => x.subtest === s.subtest);
-              const pts = attempt.scoring && attempt.scoring.points && attempt.scoring.mode !== 'irt'
-                ? (attempt.scoring.points.sections || []).find(x => x.subtest === s.subtest) : null;
-              const showIrt = irt && irt.scaled200_800 != null && (!pts || attempt.scoring.mode === 'both');
-              return `<div style="margin-bottom:12px;">
-                <div class="flex-between">
-                  <strong style="font-size:13px;">${st ? st.icon : '📘'} ${UI.esc(s.subtest)}</strong>
-                  <span class="muted small">${pts ? `<strong>${Scoring.fmtNum(pts.earned)}/${Scoring.fmtNum(pts.max)} poin</strong> • ` : ''}${showIrt ? `<strong>${irt.scaled200_800}/800</strong> • ` : ''}${s.correct}/${s.total} benar${s.essayCount ? ` • ${s.essayCount} esai dinilai manual` : ''}</span>
-                </div>
-                ${UI.progressHtml(pts ? Math.round(pts.percent) : s.score, '', 'auto')}
-              </div>`;
-            }).join('')}
+          <div class="card-header">${UI.secHead('🧪', 'Nilai per Subtest', 'rata-rata semua subtest dan nilai tiap subtest beserta bagiannya')}</div>
+          ${scoreSummaryHtml(attempt, scores, cbt, sections)}
         </div>
 
         ${global.Topics ? Topics.masteryCardHtml(cbt, [attempt], { sub: 'Materi yang sudah dan belum kamu kuasai di ujian ini' }) : ''}
@@ -1260,11 +1198,11 @@
           </div>
           ${sections.map((sc, si) => {
             const st = DB.subtestByName(sc.subtest);
-            const qs = sc.questionIds.map(id => DB.getQuestion(id)).filter(Boolean);
+            const qs = DB.orderByPart(sc.subtest, sc.questionIds.map(id => DB.getQuestion(id)).filter(Boolean));
             return `
               <div style="margin-bottom:22px;">
                 <h4 style="margin:0 0 10px;">${si + 1}. ${st ? st.icon : '📘'} ${UI.esc(sc.subtest)}</h4>
-                ${qs.map((q, qi) => reviewBlock(q, qi, attempt)).join('')}
+                ${global.Passages ? Passages.reviewHtml(qs, (q, qi) => reviewBlock(q, qi, attempt)) : qs.map((q, qi) => reviewBlock(q, qi, attempt)).join('')}
               </div>`;
           }).join('')}
         </div>
@@ -1274,6 +1212,59 @@
     content.querySelectorAll('[data-ai-explain]').forEach(btn => btn.addEventListener('click', () => openAiExplain(cbt, attempt, btn.dataset.aiExplain, btn.dataset.aiCorrect)));
     if (global.Effects) Effects.enhance(content);
     if (global.Responsive) Responsive.apply(content);
+  }
+
+  /** Chip bagian wajib soal (mis. Saintek/Soshum di Literasi Ilmu Pengetahuan). */
+  function partChip(q) {
+    const key = DB.questionPart(q);
+    if (!key) return '';
+    const pt = DB.subtestParts(q.subject).find(x => x.key === key);
+    return pt ? `<span class="qc-chip part">${UI.esc(pt.label)}</span>` : '';
+  }
+  /**
+   * Ringkasan nilai: rata-rata semua subtest + nilai tiap subtest (+ tiap bagian wajib).
+   * Satuan mengikuti metode ujian: skala 200–800 (IRT), persen poin, atau persen benar.
+   */
+  function scoreSummaryHtml(attempt, scores, cbt, sections) {
+    if (!scores.length) return '<div class="empty"><div class="empty-icon">📭</div>Tidak ada rincian subtest.</div>';
+    const irtOn = attempt.scoring && attempt.scoring.mode !== 'points' && (attempt.scoring.sections || []).some(x => x.scaled200_800 != null);
+    const ptsOn = attempt.scoring && attempt.scoring.points && attempt.scoring.mode !== 'irt';
+    const rows = scores.slice().sort((a, b) => DB.subtestOrder(a.subtest) - DB.subtestOrder(b.subtest)).map(s => {
+      const st = DB.subtestByName(s.subtest);
+      const irt = attempt.scoring && (attempt.scoring.sections || []).find(x => x.subtest === s.subtest);
+      const pts = ptsOn ? (attempt.scoring.points.sections || []).find(x => x.subtest === s.subtest) : null;
+      const pct = pts ? Math.round(pts.percent) : s.score;
+      const main = irtOn && irt && irt.scaled200_800 != null ? irt.scaled200_800 : pct;
+      // Bagian wajib: dari nilai tersimpan, atau dihitung ulang dari jawaban (hasil lama).
+      let parts = Array.isArray(s.parts) ? s.parts : [];
+      if (!parts.length && DB.subtestParts(s.subtest).length) {
+        const sec = sections.find(x => x.subtest === s.subtest);
+        const qs = sec ? sec.questionIds.map(id => DB.getQuestion(id)).filter(Boolean) : [];
+        parts = DB.partScores(s.subtest, qs, q => gradeQuestion(q, (attempt.answers || {})[q.id]));
+      }
+      // Subtest yang seluruh soalnya esai (belum dinilai) tidak ikut rata-rata.
+      const graded = (irtOn && irt && irt.scaled200_800 != null) || (pts ? Number(pts.max) > 0 : s.total > 0);
+      return { s, st, irt, pts, pct, main, parts, graded };
+    });
+    const done = rows.filter(r => r.graded);
+    const avg = done.length ? Math.round(done.reduce((n, r) => n + Number(r.main || 0), 0) / done.length) : 0;
+    const unit = irtOn ? '' : '%';
+    const scale = irtOn ? 'skala 200–800' : (ptsOn ? 'persen poin' : 'persen benar');
+    const best = done.slice().sort((a, b) => b.main - a.main)[0];
+    const low = done.slice().sort((a, b) => a.main - b.main)[0];
+    return `<div class="res-avg">
+        <div class="res-avg-main"><span>Rata-rata ${done.length} subtest</span><strong>${done.length ? avg + unit : '–'}</strong><small>${scale}${done.length < rows.length ? ` • ${rows.length - done.length} subtest menunggu nilai esai` : ''}</small></div>
+        ${done.length > 1 ? `<dl class="res-avg-side"><div><dt>Tertinggi</dt><dd>${UI.esc(best.st ? best.st.short : best.s.subtest)} • ${best.main}${unit}</dd></div>
+          <div><dt>Perlu diperkuat</dt><dd>${UI.esc(low.st ? low.st.short : low.s.subtest)} • ${low.main}${unit}</dd></div></dl>` : ''}
+      </div>
+      <ul class="res-subs">${rows.map(r => `<li>
+        <div class="res-sub-h"><strong>${r.st ? r.st.icon : '📘'} ${UI.esc(r.st ? r.st.name : r.s.subtest)}</strong>
+          <span class="res-sub-v"><b>${r.graded ? r.main + unit : '–'}</b><small>${r.pts ? `${Scoring.fmtNum(r.pts.earned)}/${Scoring.fmtNum(r.pts.max)} poin • ` : ''}${r.s.correct}/${r.s.total} benar${r.s.essayCount ? ` • ${r.s.essayCount} esai dinilai tutor` : ''}</small></span></div>
+        ${UI.progressHtml(r.pct, '', 'auto')}
+        ${r.parts.length ? `<div class="res-parts">${r.parts.map(pt => `<div class="res-part">
+            <span>${UI.esc(pt.label)}</span><b>${pt.score}%</b><small>${pt.correct}/${pt.total} benar</small>
+            <i class="res-part-bar" aria-hidden="true"><em style="width:${Math.max(2, pt.score)}%"></em></i></div>`).join('')}</div>` : ''}
+      </li>`).join('')}</ul>`;
   }
 
   /** Penjelasan sistem Poin Manual pada halaman hasil. */
@@ -1310,6 +1301,7 @@
       <div class="q-text"><span class="q-num">${qi + 1}</span><span class="rt-content">${RichText.render(q.text)}</span></div>
       <div class="qc-tags mb-1">
         <span class="qc-chip type">${UI.esc(f)}</span>
+        ${partChip(q)}
         ${g.auto ? `<span class="qc-chip ${g.correct ? 'd-mudah' : 'd-sulit'}">${g.correct ? 'BENAR' : 'BELUM TEPAT'}</span>`
                  : '<span class="qc-chip">DINILAI MANUAL</span>'}
         ${pointChipHtml(q, attempt)}
@@ -1319,7 +1311,7 @@
     if (f === 'Esai') {
       body = `<div class="muted small">Jawaban Anda:</div>
         <div class="content" style="white-space:pre-wrap;">${UI.esc(ans || '(tidak dijawab)')}</div>
-        <div class="alert alert-info mt-1">Soal esai dinilai manual oleh guru.</div>`;
+        <div class="alert alert-info mt-1">Soal esai dinilai manual oleh tutor.</div>`;
     } else if (f === 'Isian Singkat') {
       body = `<div class="ex-review-line"><span class="muted small">Jawaban Anda:</span> <strong>${UI.esc(ans || '(kosong)')}</strong></div>
         <div class="ex-review-line"><span class="muted small">Kunci:</span> <strong>${UI.esc((q.answers || []).join(' / '))}</strong></div>`;
@@ -1422,5 +1414,5 @@
     });
   }
 
-  global.Exam = { start, showResult, cleanup, gradeQuestion, isAnswered, askConfirm };
+  global.Exam = { start, showResult, cleanup, gradeQuestion, isAnswered, askConfirm, finalizeAttempt, scoreSection };
 })(window);

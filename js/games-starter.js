@@ -8,7 +8,7 @@
 (function (global) {
   'use strict';
   const S = { PU: 'Penalaran Umum (PU)', PPU: 'Pengetahuan dan Pemahaman Umum (PPU)', PBM: 'Kemampuan Memahami Bacaan dan Menulis (PBM)',
-    PK: 'Pengetahuan Kuantitatif (PK)', LBIND: 'Literasi dalam Bahasa Indonesia', LBING: 'Literasi dalam Bahasa Inggris', PM: 'Penalaran Matematika' };
+    PK: 'Pengetahuan Kuantitatif (PK)', LBIND: 'Literasi Ilmu Pengetahuan', LBING: 'Literasi dalam Bahasa Inggris', PM: 'Penalaran Matematika' };
   const p = (t) => '<p>' + String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;') + '</p>';
 
   const PG = [

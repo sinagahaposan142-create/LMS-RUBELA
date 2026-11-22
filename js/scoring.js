@@ -52,10 +52,11 @@
     };
   }
 
-  function questionMap(cbt) {
+  /** Soal ujian beserta subtestnya. Dengan `attempt`: hanya bagian yang dikerjakan peserta (kelompok pilihan disaring). */
+  function questionMap(cbt, attempt) {
     const out = [];
     if (!cbt) return out;
-    DB.cbtSections(cbt).forEach((s, si) => (s.questionIds || []).forEach(qid => {
+    (attempt ? DB.attemptSections(cbt, attempt) : DB.cbtSections(cbt)).forEach((s, si) => (s.questionIds || []).forEach(qid => {
       const q = DB.getQuestion(qid);
       if (q) out.push({ q, qid, subtest: s.subtest || q.subject || 'Lainnya', sectionIndex: si });
     }));
@@ -90,9 +91,9 @@
    * Hitung poin satu lembar jawaban.
    * @returns {{basis, earned, max, percent, correct, wrong, blank, objective, pending, wrongPoints, sections, perQuestion}}
    */
-  function computePoints(cbt, answers, essayPoints) {
+  function computePoints(cbt, answers, essayPoints, attempt) {
     const cfg = pointsConfig(cbt);
-    const items = questionMap(cbt);
+    const items = questionMap(cbt, attempt);
     const maxMap = maxPointsMap(cbt, items);
     const ans = answers || {};
     const ess = essayPoints && typeof essayPoints === 'object' ? essayPoints : {};
@@ -146,7 +147,7 @@
     const data = JSON.stringify({
       mode: modeOf(cbt), cfg, form,
       attempts: attempts.map(a => ({
-        id: a.id, submittedAt: a.submittedAt, answers: a.answers, ess: pts ? (a.essayPoints || null) : undefined
+        id: a.id, submittedAt: a.submittedAt, answers: a.answers, ess: pts ? (a.essayPoints || null) : undefined, ch: a.sectionChoice || undefined
       })).sort((a, b) => String(a.id).localeCompare(String(b.id)))
     });
     let h = 2166136261;
@@ -157,7 +158,8 @@
   function outcomes(cbt, attempt) {
     const ans = attempt.answers || {};
     const map = {};
-    questionMap(cbt).forEach(it => {
+    // Soal bagian yang tidak dipilih peserta (mis. LBI Soshum bagi pemilih Saintek) tidak dihitung.
+    questionMap(cbt, attempt).forEach(it => {
       const g = Exam.gradeQuestion(it.q, ans[it.qid]);
       map[it.qid] = g.auto ? (g.correct ? 1 : 0) : null;
     });
@@ -256,7 +258,8 @@
 
     attempts.forEach(a => {
       const rawMap = calibrated.byAttempt[a.id];
-      const sections = subtests.map(s => metricFor(s, calibrated, rawMap));
+      const taken = new Set(DB.attemptSections(cbt, a).map(x => x.subtest));
+      const sections = subtests.filter(s => taken.has(s)).map(s => metricFor(s, calibrated, rawMap));
       const allRows = calibrated.items.filter(it => rawMap[it.qid] != null)
         .map(it => ({ raw: rawMap[it.qid], b: calibrated.stats[it.qid].b, weight: calibrated.stats[it.qid].weight }));
       const rawCorrect = allRows.reduce((n, r) => n + r.raw, 0);
@@ -275,7 +278,7 @@
         scaled200_800: rawTotal ? clamp(Math.round(500 + 100 * theta), 200, 800) : null,
         sections,
         itemStats: calibrated.stats,
-        points: mode === 'irt' ? null : computePoints(cbt, a.answers, a.essayPoints)
+        points: mode === 'irt' ? null : computePoints(cbt, a.answers, a.essayPoints, a)
       };
       updated.push(DB.updateCbtAttempt(a.id, { scoring }));
     });
@@ -376,7 +379,7 @@
 
   global.Scoring = {
     VERSION, MODEL, MODES, MAX_POINTS,
-    outcomes, calibrate, estimateTheta, recomputeCbt, cohortOf,
+    questionMap, outcomes, calibrate, estimateTheta, recomputeCbt, cohortOf,
     scoringSignature, ensureFresh, scaled, scaledToPercent, scoreHtml,
     modeOf, usesPoints, pointsConfig, defaultPoints, maxPointsMap, computePoints,
     primary, label, describe, fmtNum

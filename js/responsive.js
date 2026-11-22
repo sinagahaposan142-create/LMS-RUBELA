@@ -56,6 +56,18 @@
     scope.querySelectorAll('.table-wrap').forEach(wrap => {
       const overflowing = wrap.scrollWidth > wrap.clientWidth + 2;
       wrap.classList.toggle('has-overflow', overflowing);
+      if (overflowing && !wrap.__edge) {
+        // Bayangan tepi kanan ikut bergeser bersama gulir dan hilang di ujung tabel
+        // (dulu bayangan tetap di posisi awal dan menutupi isi kolom, mis. lencana "Aktif").
+        let raf = 0;
+        wrap.__edge = () => {
+          raf = 0;
+          wrap.style.setProperty('--sl', wrap.scrollLeft + 'px');
+          wrap.classList.toggle('is-end', wrap.scrollLeft + wrap.clientWidth >= wrap.scrollWidth - 2);
+        };
+        wrap.addEventListener('scroll', () => { if (!raf) raf = requestAnimationFrame(wrap.__edge); }, { passive: true });
+      }
+      if (wrap.__edge) wrap.__edge();
       // Sisipkan petunjuk tekstual sekali saja
       if (overflowing && window.innerWidth > MOBILE_TABLE_BP) {
         if (!wrap.nextElementSibling || !wrap.nextElementSibling.classList.contains('table-scroll-hint')) {
@@ -127,10 +139,25 @@
   /* =====================================================================
    * Orkestrasi
    * ===================================================================*/
+  /** Deret tab yang dapat digeser: tab aktif digeser ke area tampil setelah digambar ulang. */
+  function revealActiveTabs(root) {
+    const scope = root && root.querySelectorAll ? root : document;
+    scope.querySelectorAll('.tabs, .subtabs').forEach(bar => {
+      if (bar.scrollWidth <= bar.clientWidth + 2) return;
+      const act = bar.querySelector('.active, [aria-selected="true"]');
+      if (!act) return;
+      const left = act.getBoundingClientRect().left - bar.getBoundingClientRect().left + bar.scrollLeft;
+      if (left < bar.scrollLeft || left + act.offsetWidth > bar.scrollLeft + bar.clientWidth) {
+        bar.scrollLeft = Math.max(0, left - (bar.clientWidth - act.offsetWidth) / 2);
+      }
+    });
+  }
+
   function apply(root) {
     try {
       labelTables(root);
       markOverflow(root);
+      revealActiveTabs(root);
       syncSideClock();
     } catch (e) {
       // Penyempurnaan gagal tidak boleh mematikan aplikasi
@@ -143,6 +170,7 @@
     if (resizeRaf) cancelAnimationFrame(resizeRaf);
     resizeRaf = requestAnimationFrame(() => {
       setVhUnit();
+      kbSchedule();
       markOverflow(document);
       syncSideClock();
       closeDrawerIfWide();
@@ -158,8 +186,8 @@
       for (const m of mutations) {
         for (const node of m.addedNodes) {
           if (node.nodeType !== 1) continue;
-          if (node.matches && (node.matches('table.table, .table-wrap') ||
-              node.querySelector && node.querySelector('table.table'))) {
+          if (node.matches && (node.matches('table.table, .table-wrap, .tabs, .subtabs') ||
+              node.querySelector && node.querySelector('table.table, .tabs, .subtabs'))) {
             touched = true;
             break;
           }
@@ -173,6 +201,107 @@
     observer.observe(document.body, { childList: true });
   }
 
+  /* =====================================================================
+   * 6. Keyboard ponsel
+   * ---------------------------------------------------------------------
+   * Di iOS Safari & Chrome Android (mode bawaan), keyboard hanya mengecilkan
+   * visual viewport: dialog/ruang kerja `position: fixed` tetap setinggi layar
+   * penuh, jadi bagian bawahnya (tempat mengetik) tertutup keyboard dan tidak
+   * dapat digulir ke atas. Area yang benar-benar terlihat dipublikasikan sebagai
+   * CSS var (--vvt, --vvh, --kb) + kelas html.kb-open; CSS menempatkan dialog &
+   * ruang kerja tepat di area itu. Kursor ketik juga digeser agar selalu terlihat.
+   * ===================================================================*/
+  const EDITABLE = 'textarea, [contenteditable="true"], [contenteditable=""], input:not([type="checkbox"]):not([type="radio"]):not([type="button"]):not([type="submit"]):not([type="file"]):not([type="range"]):not([type="color"])';
+  let baseH = window.innerHeight, baseW = window.innerWidth, kbRaf = 0;
+  const editableFocused = () => { const a = document.activeElement; return !!(a && a !== document.body && a.matches && a.matches(EDITABLE)); };
+  function kbUpdate() {
+    kbRaf = 0;
+    const vv = global.visualViewport;
+    const root = document.documentElement;
+    if (window.innerWidth !== baseW) { baseW = window.innerWidth; baseH = window.innerHeight; }
+    if (!editableFocused()) baseH = window.innerHeight;        // keyboard tertutup: tinggi acuan
+    const layoutH = root.clientHeight || window.innerHeight;
+    const vh = vv ? vv.height : window.innerHeight;
+    const top = vv ? Math.max(0, vv.offsetTop) : 0;
+    const kb = Math.max(0, Math.round(layoutH - vh - top));
+    // Chrome Android dengan interactive-widget=resizes-content: layout ikut mengecil (kb = 0); tetap dikenali dari tinggi awal.
+    const open = editableFocused() && (kb > 120 || window.innerHeight < baseH - 150);
+    root.style.setProperty('--vvt', top + 'px');
+    root.style.setProperty('--vvh', Math.round(vh) + 'px');
+    root.style.setProperty('--kb', kb + 'px');
+    root.classList.toggle('kb-open', open);
+    if (open) ensureCaretVisible();
+  }
+  const kbSchedule = () => { if (!kbRaf) kbRaf = requestAnimationFrame(kbUpdate); };
+
+  /** Wadah gulir terdekat (dialog, ruang kerja, atau halaman). */
+  function scrollParent(el) {
+    for (let n = el && el.parentElement; n && n !== document.body; n = n.parentElement) {
+      const st = getComputedStyle(n);
+      if (/(auto|scroll)/.test(st.overflowY) && n.scrollHeight > n.clientHeight + 1) return n;
+    }
+    return document.scrollingElement || document.documentElement;
+  }
+  /** Posisi kursor ketik (contenteditable) atau kolom isian. */
+  function caretRect(el) {
+    if (el.isContentEditable) {
+      const sel = global.getSelection && getSelection();
+      if (sel && sel.rangeCount && el.contains(sel.anchorNode)) {
+        const r = sel.getRangeAt(0).cloneRange();
+        r.collapse(false);
+        const rects = r.getClientRects();
+        const rect = rects.length ? rects[rects.length - 1] : null;
+        if (rect && (rect.height || rect.top)) return rect;
+      }
+    }
+    const box = el.getBoundingClientRect();
+    if (el.tagName === 'TEXTAREA' && box.height > 120) {
+      // Perkiraan baris kursor di textarea tinggi: proporsional terhadap posisi kursor dalam teks.
+      const frac = el.value ? (el.selectionEnd || 0) / el.value.length : 0;
+      const y = box.top + Math.min(box.height - 24, Math.max(0, (el.scrollHeight * frac) - el.scrollTop));
+      return { top: y, bottom: y + 24 };
+    }
+    return box;
+  }
+  function ensureCaretVisible() {
+    const el = document.activeElement;
+    if (!el || !el.matches || !el.matches(EDITABLE)) return;
+    const vv = global.visualViewport;
+    const viewTop = vv ? vv.offsetTop : 0;
+    const viewBottom = viewTop + (vv ? vv.height : window.innerHeight);
+    const r = caretRect(el);
+    const margin = 24;
+    const sp = scrollParent(el);
+    const spTop = sp === document.scrollingElement || sp === document.documentElement ? viewTop : Math.max(viewTop, sp.getBoundingClientRect().top);
+    if (r.bottom > viewBottom - margin) sp.scrollTop += r.bottom - (viewBottom - margin);
+    else if (r.top < spTop + margin) sp.scrollTop -= (spTop + margin) - r.top;
+  }
+
+  if (global.visualViewport) {
+    global.visualViewport.addEventListener('resize', kbSchedule, { passive: true });
+    global.visualViewport.addEventListener('scroll', kbSchedule, { passive: true });
+  }
+  document.addEventListener('focusin', (e) => {
+    if (!e.target.matches || !e.target.matches(EDITABLE)) return;
+    kbSchedule();
+    // Keyboard muncul dengan animasi ±250 ms: periksa lagi setelahnya.
+    setTimeout(kbSchedule, 320);
+    setTimeout(kbSchedule, 650);
+  });
+  document.addEventListener('focusout', () => setTimeout(kbSchedule, 60));
+  /** Kolom esai (tugas & CBT) tumbuh mengikuti isi: satu area gulir saja, kursor tidak tersembunyi di kotak kecil. */
+  function growEssay(el) {
+    if (!el || el.tagName !== 'TEXTAREA' || !el.hasAttribute('data-essay')) return;
+    el.style.height = 'auto';
+    el.style.height = Math.min(el.scrollHeight + 2, Math.max(window.innerHeight * 3, 1200)) + 'px';
+  }
+  // Mengetik di akhir teks panjang: kursor tetap di atas keyboard.
+  document.addEventListener('input', (e) => {
+    growEssay(e.target);
+    if (document.documentElement.classList.contains('kb-open') && e.target.matches && e.target.matches(EDITABLE)) requestAnimationFrame(ensureCaretVisible);
+  });
+  document.addEventListener('focusin', (e) => growEssay(e.target));
+
   setVhUnit();
   window.addEventListener('resize', onResize, { passive: true });
   window.addEventListener('orientationchange', onResize, { passive: true });
@@ -181,5 +310,5 @@
     observe();
   });
 
-  global.Responsive = { apply, labelTables, markOverflow, syncSideClock };
+  global.Responsive = { apply, labelTables, markOverflow, revealActiveTabs, syncSideClock };
 })(window);
