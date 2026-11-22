@@ -141,9 +141,16 @@
     if (!global.Topics || !course || !course.subtest) return '';
     return Topics.pickerHtml('ceTp', { hint: `Mengikuti subtest kelas: ${course.subtest}.` });
   }
-  function bindTopicField(root, course, user, draft, onDirty) {
-    if (!global.Topics || !course || !course.subtest) return;
-    Topics.bindPicker(root, {
+  /* Konten baru: Materi bawaan = Rencana Materi minggu ini (sekali per formulir). */
+  const autoTopicDone = new WeakSet();
+  function bindTopicField(root, course, user, draft, onDirty, isNew) {
+    if (!global.Topics || !course || !course.subtest) return null;
+    if (isNew && !draft.topicId && !autoTopicDone.has(draft)) {
+      autoTopicDone.add(draft);
+      const mp = DB.materialPlanForDate(course.id, UI.todayYMD());
+      if (mp && mp.topicId && Topics.get(mp.topicId)) { draft.topicId = mp.topicId; draft.subtopicId = mp.subtopicId || null; }
+    }
+    return Topics.bindPicker(root, {
       user, subtest: course.subtest, value: { topicId: draft.topicId, subtopicId: draft.subtopicId },
       onChange: (v) => { draft.topicId = v.topicId; draft.subtopicId = v.subtopicId; onDirty(); }
     });
@@ -151,6 +158,40 @@
   function topicRef(course, draft) {
     if (!global.Topics || !course || !course.subtest) return {};
     return Topics.sanitizeRef(course.subtest, draft.topicId, draft.subtopicId);
+  }
+  /** Nilai awal dari Rencana Materi (tab Rencana Materi di Ruang Kelas). */
+  function prefillOf(o, editing) {
+    const p = !editing && o.prefill ? o.prefill : null;
+    return {
+      title: p ? String(p.title || '') : '', topicId: p ? p.topicId || null : null, subtopicId: p ? p.subtopicId || null : null,
+      materialPlanId: editing ? (editing.materialPlanId || null) : (p ? p.materialPlanId || null : null)
+    };
+  }
+  /**
+   * Pilihan judul dari Rencana Materi & Materi subtest (js/syllabus.js); tetap bisa diketik bebas.
+   * Memilih item juga mengisi Materi/Sub Materi (bila ada pemilihnya) dan menautkan konten ke rencananya.
+   */
+  function bindTitlePicker(main, course, draft, topicPick, onDirty) {
+    const input = main.querySelector('#ceTitle');
+    if (!input || !global.Syllabus) return;
+    Syllabus.attachPicker(input, {
+      courseId: course.id,
+      onPick: (it) => {
+        draft.title = input.value;
+        draft.materialPlanId = it.planId || null;
+        if (it.topicId) {
+          draft.topicId = it.topicId; draft.subtopicId = it.subtopicId || null;
+          if (topicPick && topicPick.set) topicPick.set({ topicId: draft.topicId, subtopicId: draft.subtopicId });
+        }
+        onDirty();
+      }
+    });
+    // Judul diketik ulang sehingga tidak lagi sama dengan rencana → tautan rencana dilepas.
+    input.addEventListener('input', (e) => {
+      if (!e.isTrusted || !draft.materialPlanId) return;
+      const m = DB.getMaterialPlan(draft.materialPlanId);
+      if (!m || input.value.trim().toLowerCase() !== DB.materialPlanLabel(m).toLowerCase()) draft.materialPlanId = null;
+    });
   }
 
   /* =====================================================================
@@ -167,12 +208,14 @@
       return;
     }
 
+    const pre = prefillOf(o, editing);
     const draft = {
-      title: editing ? editing.title : '',
+      title: editing ? editing.title : pre.title,
       content: editing ? editing.content : '',
       link: editing ? (editing.link || '') : '',
-      topicId: editing ? (editing.topicId || null) : null,
-      subtopicId: editing ? (editing.subtopicId || null) : null
+      topicId: editing ? (editing.topicId || null) : pre.topicId,
+      subtopicId: editing ? (editing.subtopicId || null) : pre.subtopicId,
+      materialPlanId: pre.materialPlanId
     };
     let dirty = false;
 
@@ -212,13 +255,14 @@
             <label for="ceLink">Tautan pendukung</label>
             <input id="ceLink" name="link" type="url" value="${esc(draft.link)}"
                    placeholder="https://drive.google.com/..." />
-            <div class="muted small">Tautan Google Drive, YouTube, atau situs rujukan. Tampil sebagai tombol di halaman siswa.</div>
+            <div class="muted small">Tautan Google Drive, YouTube, atau situs rujukan. Tampil sebagai tombol di halaman mentee.</div>
           </div>
         </div>
       </form>`;
 
     const main = wsEl.querySelector('#ceMain');
-    bindTopicField(main, course, user, draft, () => { dirty = true; });
+    const matTopics = bindTopicField(main, course, user, draft, () => { dirty = true; }, !editing);
+    bindTitlePicker(main, course, draft, matTopics, () => { dirty = true; paintPreview(); });
     Editor.attach(main, {
       onInput: (el) => {
         if (el.id === 'ceContent') { draft.content = el.innerHTML; dirty = true; paintPreview(); }
@@ -234,8 +278,8 @@
     function paintPreview() {
       wsEl.querySelector('#ceSide').innerHTML = `
         <div class="ce-side-head">
-          <h3>👁️ Pratinjau Siswa</h3>
-          <p class="muted small">Tampilan materi ini di halaman siswa</p>
+          <h3>👁️ Pratinjau Mentee</h3>
+          <p class="muted small">Tampilan materi ini di halaman mentee</p>
         </div>
         <div class="ce-preview">
           <div class="list-item">
@@ -260,7 +304,8 @@
         courseId: course.id,
         title,
         content: RichText.sanitize(draft.content),
-        link: form.querySelector('#ceLink').value.trim()
+        link: form.querySelector('#ceLink').value.trim(),
+        materialPlanId: draft.materialPlanId || null
       }, topicRef(course, draft));
       let saved;
       if (editing) {
@@ -290,15 +335,17 @@
       return;
     }
 
+    const pre = prefillOf(o, editing);
     const draft = {
-      title: editing ? editing.title : '',
+      title: editing ? editing.title : pre.title,
       description: editing ? (editing.description || '') : '',
       link: editing ? (editing.link || '') : '',
       sections: editing && editing.sections && editing.sections.length
         ? JSON.parse(JSON.stringify(editing.sections))
         : [{ title: '', content: '' }],
-      topicId: editing ? (editing.topicId || null) : null,
-      subtopicId: editing ? (editing.subtopicId || null) : null
+      topicId: editing ? (editing.topicId || null) : pre.topicId,
+      subtopicId: editing ? (editing.subtopicId || null) : pre.subtopicId,
+      materialPlanId: pre.materialPlanId
     };
     let dirty = false;
     let activeSec = 0;
@@ -364,7 +411,8 @@
         </form>`;
 
       const main = wsEl.querySelector('#ceMain');
-      bindTopicField(main, course, user, draft, () => { dirty = true; });
+      const modTopics = bindTopicField(main, course, user, draft, () => { dirty = true; }, !editing);
+      bindTitlePicker(main, course, draft, modTopics, () => { dirty = true; paintPreview(); });
       Editor.attach(main, {
         onInput: (el) => {
           if (el.id === 'ceSecContent') {
@@ -409,7 +457,7 @@
       const filled = draft.sections.filter(s => (s.title || '').trim() || RichText.plain(s.content, 50).trim());
       wsEl.querySelector('#ceSide').innerHTML = `
         <div class="ce-side-head">
-          <h3>👁️ Pratinjau Siswa</h3>
+          <h3>👁️ Pratinjau Mentee</h3>
           <p class="muted small">${filled.length} bagian akan tampil</p>
         </div>
         <div class="ce-preview">
@@ -448,7 +496,8 @@
         title,
         description: form.querySelector('#ceDesc').value.trim(),
         link: form.querySelector('#ceLink').value.trim(),
-        sections
+        sections,
+        materialPlanId: draft.materialPlanId || null
       }, topicRef(course, draft));
       let saved;
       if (editing) {
@@ -478,8 +527,12 @@
       return;
     }
 
+    const pre = prefillOf(o, editing);
     const draft = {
-      title: editing ? editing.title : '',
+      title: editing ? editing.title : pre.title,
+      topicId: editing ? (editing.topicId || null) : pre.topicId,
+      subtopicId: editing ? (editing.subtopicId || null) : pre.subtopicId,
+      materialPlanId: pre.materialPlanId,
       url: editing ? editing.url : '',
       notes: editing ? (editing.notes || '') : '',
       duration: editing ? Math.round((editing.duration || 0) / 60) : 90,
@@ -528,6 +581,7 @@
       </form>`;
 
     const main = wsEl.querySelector('#ceMain');
+    bindTitlePicker(main, course, draft, null, () => { dirty = true; paintPreview(); });
     Editor.attach(main, {
       onInput: (el) => { if (el.id === 'ceNotes') { draft.notes = el.innerHTML; dirty = true; paintPreview(); } }
     });
@@ -540,8 +594,8 @@
       const dur = Number(main.querySelector('#ceDur').value) || 0;
       wsEl.querySelector('#ceSide').innerHTML = `
         <div class="ce-side-head">
-          <h3>👁️ Pratinjau Siswa</h3>
-          <p class="muted small">Tampilan rekaman di halaman siswa</p>
+          <h3>👁️ Pratinjau Mentee</h3>
+          <p class="muted small">Tampilan rekaman di halaman mentee</p>
         </div>
         <div class="ce-preview">
           <div class="list-item">
@@ -567,14 +621,15 @@
       if (!title) { UI.toast('Judul rekaman wajib diisi.', 'error'); return; }
       if (!/^https?:\/\//i.test(url)) { UI.toast('URL video belum valid.', 'error'); return; }
 
-      const base = {
+      const base = Object.assign({
         courseId: course.id,
         title,
         url,
+        materialPlanId: draft.materialPlanId || null,
         notes: RichText.sanitize(draft.notes),
         duration: (Number(form.querySelector('#ceDur').value) || 0) * 60,
         recordedAt: new Date(form.querySelector('#ceDate').value).getTime() || Date.now()
-      };
+      }, topicRef(course, draft));
       let saved;
       if (editing) {
         const patch = DB.stampEditor(base, user);
@@ -601,7 +656,7 @@
    * ===================================================================*/
   const ASSIGN_MODES = [
     { key: 'uraian', icon: '✍️', label: 'Jawaban Uraian',
-      desc: 'Siswa menulis jawaban bebas. Dinilai manual oleh tutor.' },
+      desc: 'Mentee menulis jawaban bebas. Dinilai manual oleh tutor.' },
     { key: 'soal', icon: '🧮', label: 'Berbasis Soal',
       desc: 'Susun dari Bank Soal dengan 8 format soal. Nilai otomatis untuk format objektif.' }
   ];
@@ -617,8 +672,12 @@
       return;
     }
 
+    const pre = prefillOf(o, editing);
     const draft = {
-      title: editing ? editing.title : '',
+      title: editing ? editing.title : pre.title,
+      topicId: editing ? (editing.topicId || null) : pre.topicId,
+      subtopicId: editing ? (editing.subtopicId || null) : pre.subtopicId,
+      materialPlanId: pre.materialPlanId,
       description: editing ? (editing.description || '') : '',
       dueDate: UI.toDateInput(editing ? editing.dueDate : (Date.now() + 7 * 86400000)),
       mode: editing ? (editing.mode || 'uraian') : 'uraian',
@@ -704,7 +763,7 @@
             <h3 class="ce-h">3. Instruksi Tugas</h3>
             ${Editor.toolbarHtml('ceDesc')}
             <div id="ceDesc" class="qe-editor" contenteditable="true"
-                 data-ph="Jelaskan apa yang harus dikerjakan siswa. Rumus, tabel, gambar, dan tautan tersedia.">${draft.description}</div>
+                 data-ph="Jelaskan apa yang harus dikerjakan mentee. Rumus, tabel, gambar, dan tautan tersedia.">${draft.description}</div>
           </div>
 
           <div class="ce-card">
@@ -738,6 +797,7 @@
         </form>`;
 
       const main = wsEl.querySelector('#ceMain');
+      bindTitlePicker(main, course, draft, null, () => { dirty = true; paintPreview(); });
       Editor.attach(main, {
         onInput: (el) => { if (el.id === 'ceDesc') { draft.description = el.innerHTML; dirty = true; paintPreview(); } }
       });
@@ -807,7 +867,6 @@
       draft.description = (wsEl.querySelector('#ceDesc') || {}).innerHTML || draft.description;
       draft.rubric = (wsEl.querySelector('#ceRubric') || {}).value || draft.rubric;
       let sub = course.subtest || (DB.SUBTESTS[0] && DB.SUBTESTS[0].name);
-      let q = '';
 
       Editor.openSubDialog('Ambil Soal dari Bank Soal', `
         <div class="form-row">
@@ -890,7 +949,7 @@
       const autoCount = qs.filter(q => (q.questionType || 'Pilihan Ganda') !== 'Esai').length;
       wsEl.querySelector('#ceSide').innerHTML = `
         <div class="ce-side-head">
-          <h3>👁️ Pratinjau Siswa</h3>
+          <h3>👁️ Pratinjau Mentee</h3>
           <p class="muted small">${isSoal ? `${qs.length} soal • ${autoCount} dinilai otomatis` : 'jawaban uraian'}</p>
         </div>
         <div class="ce-preview">
@@ -906,7 +965,7 @@
             ${isSoal ? (qs.length ? `<ol class="ce-prev-q">${qs.map(q =>
               `<li><span class="muted small">${esc(q.questionType || '')}</span><div class="rt-content">${RichText.render(q.text || '')}</div></li>`).join('')}</ol>`
               : '<div class="empty" style="padding:16px;"><div class="empty-icon">📚</div>Belum ada soal.</div>')
-              : '<div class="ce-prev-answer">Kolom jawaban uraian siswa</div>'}
+              : '<div class="ce-prev-answer">Kolom jawaban uraian mentee</div>'}
           </div>
         </div>`;
     }
@@ -925,16 +984,17 @@
         return;
       }
 
-      const base = {
+      const base = Object.assign({
         courseId: course.id,
         title,
+        materialPlanId: draft.materialPlanId || null,
         description: RichText.sanitize(draft.description),
         dueDate: new Date(due).getTime(),
         mode: draft.mode,
         questionIds: draft.mode === 'soal' ? draft.questionIds.slice() : [],
         rubric: form.querySelector('#ceRubric').value.trim(),
         maxScore: Math.max(1, Math.min(100, Number(form.querySelector('#ceMax').value) || 100))
-      };
+      }, topicRef(course, draft));
       let saved;
       if (editing) {
         const patch = DB.stampEditor(base, user);

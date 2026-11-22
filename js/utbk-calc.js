@@ -21,7 +21,7 @@
     star: svg('<path d="m12 3 2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1L3.2 9.5l6.1-.9Z"/>'),
     spark: svg('<path d="M12 3v4M12 17v4M3 12h4M17 12h4M6.3 6.3l2.5 2.5M15.2 15.2l2.5 2.5M6.3 17.7l2.5-2.5M15.2 8.8l2.5-2.5"/>')
   };
-  const SUB = () => (global.DB && DB.SUBTESTS ? DB.SUBTESTS : PTN.CODES.map(code => ({ code, short: code, name: code })));
+  const SUB = () => (global.DB && DB.BASE_SUBTESTS ? DB.BASE_SUBTESTS : PTN.CODES.map(code => ({ code, short: code, name: code })));
   const SYSTEM = 'Kamu konselor pendidikan untuk siswa SMA di Indonesia yang bersiap UTBK-SNBT. Gunakan HANYA data yang diberikan. ' +
     'Jangan mengarang skor, daya tampung, kampus, atau jurusan di luar data. Peluang berasal dari model sederhana aplikasi, bukan prediksi resmi SNPMB; ' +
     'sampaikan dengan jujur. Jawab dalam Bahasa Indonesia yang ringkas, hangat, dan konkret.';

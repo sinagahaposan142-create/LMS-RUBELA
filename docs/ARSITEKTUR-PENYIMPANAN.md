@@ -120,6 +120,23 @@ menyimpan video/berkas besar. Langkahnya: tambahkan Blob store di Vercel, buat e
 unggah bertanda tangan yang memakai `blobPolicy` yang sama, lalu simpan URL/pathname blob
 di record alih-alih kunci `qris:`/`proof:`.
 
+### Bagaimana dengan Google Drive? (dianalisis ronde 20)
+
+Tautan folder Google Drive saja tidak cukup untuk mengunggah: menulis ke Drive butuh Google Drive API
+dengan izin (OAuth). Pilihan yang ada:
+
+| Cara | Catatan |
+|---|---|
+| Akun layanan (*service account*) + Drive API dari Vercel | Akun layanan tidak punya kuota penyimpanan dan tidak dapat memiliki berkas; hanya bisa mengunggah ke **Shared Drive** (Google Workspace) atau atas nama pengguna lewat OAuth ([dokumentasi Google](https://developers.google.com/workspace/drive/api/guides/about-shareddrives)). Gmail biasa tidak punya Shared Drive. |
+| OAuth akun Google pemilik (token penyegar disimpan di env Vercel) | Bisa ke Drive pribadi 15 GB. Server harus menjadi perantara agar aturan akses (`blobPolicy`) tetap berlaku; berkas pribadi (bukti transfer, Mesin Waktu) tidak boleh dibuat publik. Kuota API & batas unggah perlu ditangani. |
+| Google Apps Script sebagai penerima unggahan | Paling mudah dipasang, tetapi kuota eksekusi dan ukuran permintaan Apps Script kecil, dan URL-nya harus dilindungi rahasia bersama dari server. |
+
+**Saran:** bila Turso mulai penuh, pakai penyimpanan objek yang memang untuk aplikasi, misalnya
+**Cloudflare R2** (gratis 10 GB/bulan, tanpa biaya keluar data; [harga R2](https://developers.cloudflare.com/r2/pricing))
+atau Vercel Blob. Keduanya cocok dengan pola sekarang: server memeriksa `blobPolicy`, lalu membuat
+URL unggah/unduh bertanda tangan berumur pendek. Drive tetap cocok sebagai tempat **cadangan** atau
+untuk tautan materi yang dibagikan manual (kolom "Tautan pendukung" di Materi sudah menerima link Drive).
+
 ## Risiko yang tersisa
 
 - Turso adalah satu titik kegagalan. Aktifkan cadangan/point-in-time restore sesuai paket.

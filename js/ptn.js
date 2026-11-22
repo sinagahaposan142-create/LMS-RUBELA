@@ -251,7 +251,8 @@
   function tryoutScores(studentId) {
     if (!global.DB) return { scores: {}, attempts: 0 };
     const nameToCode = {};
-    (DB.SUBTESTS || []).forEach(s => { nameToCode[s.name] = s.code; });
+    // Varian (mis. LBI Saintek/Soshum) dihitung sebagai subtest induknya (LBIND).
+    (DB.SUBTESTS || []).forEach(s => { const c = s.variantOf || (s.custom ? null : s.code); if (c) nameToCode[s.name] = c; });
     const attempts = DB.getCbtAttempts().filter(a => a.studentId === studentId && a.submittedAt && a.scoring && Array.isArray(a.scoring.sections))
       .sort((a, b) => b.submittedAt - a.submittedAt);
     const bucket = {};
